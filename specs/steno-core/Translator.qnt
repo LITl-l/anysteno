@@ -2,6 +2,13 @@
 ///
 /// @source SRC-1 DESIGN.md "Core modules" → `dictionary`; "Key decisions" → beginner theory (a prefix entry must wait one stroke) (anysteno main @ 7f94883e)
 /// @source SRC-2 module docs of crates/steno-core/src/dictionary.rs (multi-stroke keys are joined by `/`; Translation::NoMatch carries one stroke)
+/// @source SRC-3 DESIGN.md "Goals" (anysteno main @ 7f94883e)
+///
+/// Why: the product concept in SRC-3 (usable on any keyboard, in any language, and approachable for
+/// beginners so that steno is easier to learn) is what AC decisions here are judged against. Greedy
+/// longest match (CommitLongest) follows from it: a learner must be able to predict the output from the
+/// strokes alone, and multi-stroke entries arrive with every new language pack and user dictionary, so
+/// a shorter entry must never win just because a longer lookahead failed.
 /// @story US-01 As a writer, I want multi-stroke entries to win over their single-stroke prefixes and unknown strokes to show up, so that I always see what I chorded.
 /// @limit Dictionary loading, user overlays and the engine's undo stroke — out of scope (pack / engine tests).
 /// @limit When flush() is called (space / idle) is the engine's decision — here flush is just an action the environment may take at any time.

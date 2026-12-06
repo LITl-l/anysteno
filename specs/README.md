@@ -28,20 +28,16 @@ trs conform specs/steno-core/ChordAccumulator.qnt --adapter "$ADAPTER chord" \
 trs check  specs/steno-core/Translator.qnt
 trs matrix specs/steno-core/Translator.qnt
 trs conform specs/steno-core/Translator.qnt --adapter "$ADAPTER translator" \
-  --record .trs-out/translator
+  --traces 300 --max-steps 12 --record .trs-out/translator
 ```
 
 The chord spec needs `--traces 200 --max-steps 20`: with the defaults (20 × 10), random
 traces rarely produce a rolled chord, and `Witness_RolledChord` comes back
-`unexercised`. `--record` must point outside any directory the adapter needs.
+`unexercised`. The Translator needs `--traces 300 --max-steps 12` for the same reason:
+`Witness_ThreeStroke` needs three specific pushes in a row. `--record` must point outside any directory the adapter needs.
 `.trs-out/` is gitignored.
 
 `trs check` on the Translator takes 10–16 minutes, because Apalache verifies 9 properties to depth 10.
 The ChordAccumulator check takes under a minute.
 
 Exit codes: `0` no findings, `1` findings, `2` trs could not check (this is not a pass).
-
-The Translator conform currently exits `1`. When a waiting buffer such as `A, B` is followed by a
-stroke that cannot extend it, steno-core commits the strokes one at a time (`a`, `b`). It never
-commits the longest leading entry (`ab`), which is what DESIGN.md's "greedy longest match"
-promises. Replay it with `push A → push B → push D`.
