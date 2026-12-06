@@ -142,23 +142,22 @@ impl Translator {
                 break; // wait for the next stroke
             }
 
-            if let Some(text) = dict.lookup(&joined) {
-                out.push(Translation::Text {
-                    strokes: std::mem::take(&mut self.buffer),
-                    text: text.to_string(),
-                });
-                break;
-            }
-
-            // The whole buffer doesn't match and can't extend: commit the oldest
-            // stroke on its own, then re-evaluate the remainder.
-            let first = self.buffer.remove(0);
-            match dict.lookup(&first) {
-                Some(text) => out.push(Translation::Text {
-                    strokes: vec![first],
-                    text: text.to_string(),
+            // The buffer can't extend: commit its longest leading run that is an
+            // entry (the whole buffer first), then re-evaluate the remainder.
+            // Committing only the oldest stroke here would split an entry like
+            // `A/B` when a stroke kills the longer `A/B/C` lookahead.
+            let longest = (1..=self.buffer.len()).rev().find_map(|n| {
+                dict.lookup(&self.buffer[..n].join("/"))
+                    .map(|text| (n, text.to_string()))
+            });
+            match longest {
+                Some((n, text)) => out.push(Translation::Text {
+                    strokes: self.buffer.drain(..n).collect(),
+                    text,
                 }),
-                None => out.push(Translation::NoMatch { stroke: first }),
+                None => out.push(Translation::NoMatch {
+                    stroke: self.buffer.remove(0),
+                }),
             }
         }
         out
@@ -225,6 +224,41 @@ mod tests {
         assert_eq!(
             tr.push(&d, "HAT".into()),
             vec![text(&["KAT"], "cat"), text(&["HAT"], "hat")]
+        );
+    }
+
+    #[test]
+    fn dead_end_commits_longest_leading_entry_not_single_stroke() {
+        let d = dict(&[
+            ("A", "a"),
+            ("A/B", "ab"),
+            ("A/B/C", "abc"),
+            ("B", "b"),
+            ("C/D", "cd"),
+        ]);
+        let mut tr = Translator::new();
+        assert_eq!(tr.push(&d, "A".into()), vec![]);
+        assert_eq!(tr.push(&d, "B".into()), vec![]); // could still be A/B/C
+        assert_eq!(
+            tr.push(&d, "D".into()),
+            vec![
+                text(&["A", "B"], "ab"),
+                Translation::NoMatch { stroke: "D".into() }
+            ]
+        );
+        assert!(tr.pending().is_empty());
+    }
+
+    #[test]
+    fn flush_commits_longest_leading_entry_then_remainder() {
+        let d = dict(&[("A", "a"), ("A/B", "ab"), ("A/B/C/D", "abcd"), ("C", "c")]);
+        let mut tr = Translator::new();
+        for s in ["A", "B", "C"] {
+            assert_eq!(tr.push(&d, s.into()), vec![]);
+        }
+        assert_eq!(
+            tr.flush(&d),
+            vec![text(&["A", "B"], "ab"), text(&["C"], "c")]
         );
     }
 
