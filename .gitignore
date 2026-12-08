@@ -14,3 +14,6 @@ result-*
 
 # trs conform / check scratch output
 /.trs-out/
+
+# Claude Code runtime files
+/.claude/*.lock

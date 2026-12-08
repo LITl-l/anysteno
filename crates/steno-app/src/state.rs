@@ -143,6 +143,11 @@ impl Paths {
         let root = ProjectDirs::from("dev", "anysteno", "anysteno")
             .map(|d| d.config_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from(".anysteno"));
+        Self::at(root)
+    }
+
+    /// Config rooted at `root` instead of the platform config dir.
+    pub fn at(root: PathBuf) -> Self {
         Self {
             settings_file: root.join("settings.json"),
             packs_dir: root.join("packs"),
