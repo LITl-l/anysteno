@@ -6,26 +6,12 @@ mod platform;
 mod state;
 mod ui;
 
-/// Size used the first time the app runs, before there is a saved one.
-const DEFAULT_SIZE: [f32; 2] = [980.0, 760.0];
-
-fn main() -> eframe::Result<()> {
-    // Config is read before the window opens so the saved size can be applied
-    // to the viewport rather than resizing visibly after the first frame.
-    let boot = app::boot();
-    let size = boot.settings.window.unwrap_or(DEFAULT_SIZE);
-
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size(size)
-            .with_min_inner_size([720.0, 560.0])
-            .with_title("anysteno"),
-        ..Default::default()
+fn main() {
+    // An explicit config dir runs the app against a throwaway profile (demos,
+    // screenshots) without touching the user's settings and packs.
+    let root = match std::env::var_os("ANYSTENO_CONFIG_DIR") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => state::Paths::resolve().root,
     };
-
-    eframe::run_native(
-        "anysteno",
-        options,
-        Box::new(|_cc| Ok(Box::new(app::StenoApp::new(boot)))),
-    )
+    ui::run(root.to_string_lossy().into_owned());
 }

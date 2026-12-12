@@ -7,19 +7,22 @@
 
 use std::time::Instant;
 
-use eframe::egui;
-use steno_core::{Pack, SessionStats};
+use nsh_core::prelude::*;
+use steno_core::SessionStats;
 
 use super::theme::{font, Theme, SPACE_LG, SPACE_MD, SPACE_SM};
-use super::{card, gap, heading, keyboard, muted, stat};
+use super::{
+    button, card, heading, keyboard, mono, muted, row, selectable, small, space, stat, Store,
+};
 use crate::app::StenoEvent;
 use crate::platform::capture::Status;
-use crate::state::{Mode, Settings};
+use crate::state::Mode;
 
 /// How many recent strokes the feed keeps.
 const FEED_LEN: usize = 12;
 
 /// One line of the live feed: what was chorded and what it produced.
+#[derive(Debug, Clone, PartialEq)]
 pub struct FeedLine {
     pub stroke: String,
     pub result: Result<String, String>,
@@ -31,14 +34,6 @@ pub struct PracticeState {
     stats: SessionStats,
     started: Option<Instant>,
     last_stroke: String,
-}
-
-/// What the user asked for on this frame.
-#[derive(Default)]
-pub struct PracticeAction {
-    pub clear: bool,
-    pub undo: bool,
-    pub settings_changed: bool,
 }
 
 impl PracticeState {
@@ -89,155 +84,142 @@ pub fn handle_events(state: &mut PracticeState, events: &[StenoEvent]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn show(
-    ui: &mut egui::Ui,
-    state: &mut PracticeState,
-    theme: &Theme,
-    pack: &Pack,
-    held: &[String],
-    pending: &[String],
-    output: &str,
-    suppression: &Status,
-    settings: &mut Settings,
-) -> PracticeAction {
-    let mut action = PracticeAction::default();
+/// Everything the screen shows apart from the live keyboard.
+#[derive(Debug, Clone, PartialEq)]
+struct Page {
+    theme: Theme,
+    mode: Mode,
+    suppression: Status,
+    output: String,
+    feed: Vec<FeedLine>,
+    stats: SessionStats,
+    pending: Vec<String>,
+}
 
-    ui.horizontal(|ui| {
-        heading(ui, theme, "Practice");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Clear").clicked() {
-                action.clear = true;
-            }
-            if ui.button("Undo").clicked() {
-                action.undo = true;
-            }
-        });
+/// The Practice screen.
+pub fn page_view(store: Store) -> impl IntoElement {
+    let page = store.select(|m| Page {
+        theme: m.theme(),
+        mode: m.settings.mode,
+        suppression: m.suppression_status(),
+        output: m.output(),
+        feed: m.practice.feed.clone(),
+        stats: m.practice.stats.clone(),
+        pending: m.pending(),
     });
-
-    // Output destination. This is a consequential switch, so it says where the
-    // text will land rather than naming an internal mode.
-    ui.horizontal(|ui| {
-        for mode in [Mode::InApp, Mode::SystemWide] {
-            if ui
-                .selectable_label(settings.mode == mode, mode.label())
-                .clicked()
-                && settings.mode != mode
-            {
-                settings.mode = mode;
-                action.settings_changed = true;
-            }
+    view().flex_1().child(dynamic(move || {
+        let p = page.get();
+        let t = p.theme;
+        let mut v = view()
+            .flex_1()
+            .gap(px(SPACE_SM))
+            .child(
+                row()
+                    .justify_between()
+                    .child(heading(&t, "Practice"))
+                    .child(
+                        row()
+                            .child(button(&t, "Undo", move || store.write(|m| m.undo())))
+                            .child(button(&t, "Clear", move || store.write(|m| m.clear_output()))),
+                    ),
+            )
+            .child(destination(store, &t, p.mode));
+        if p.mode == Mode::SystemWide {
+            v = v.child(suppression_note(&t, &p.suppression));
         }
-    });
-    if settings.mode == Mode::SystemWide {
-        let (text, colour) = match suppression {
-            Status::NotStarted => (
-                "Starting global capture…".to_string(),
-                theme.muted,
-            ),
-            Status::Suppressing => (
-                "Raw keys are held back — the other app sees only the translation.".to_string(),
-                theme.ok,
-            ),
-            Status::Observing(reason) => (
-                format!(
-                    "The letters you press also reach the other app: {reason}."
-                ),
-                theme.mid,
-            ),
+
+        let output = if p.output.is_empty() {
+            muted(&t, "Chord something — what you write appears here.")
+        } else {
+            mono(&p.output, font::MONO_LG, t.text).test_id("output")
         };
-        ui.label(egui::RichText::new(text).font(font::small()).color(colour));
+
+        v.child(space(SPACE_SM))
+            .child(card(&t).min_h(px(96.0)).child(output))
+            .child(space(SPACE_SM))
+            .child(keyboard::live(store, 0.0, |m| (m.held(), Vec::new())))
+            .child(keyboard::legend(&t))
+            // The feed sits directly under the keyboard: "what I just pressed"
+            // and "what it produced" belong next to each other.
+            .child(space(SPACE_SM))
+            .child(
+                row()
+                    .items_start()
+                    .gap(px(SPACE_LG))
+                    .child(feed(&t, &p.feed))
+                    .child(totals(&t, &p.stats, &p.pending)),
+            )
+    }))
+}
+
+/// Output destination. This is a consequential switch, so it says where the
+/// text will land rather than naming an internal mode.
+fn destination(store: Store, t: &Theme, current: Mode) -> View {
+    let mut r = row();
+    for mode in [Mode::InApp, Mode::SystemWide] {
+        r = r.child(selectable(t, current == mode, mode.label(), move || {
+            store.write(|m| m.set_mode(mode))
+        }));
     }
+    r
+}
 
-    ui.add_space(SPACE_MD);
+fn suppression_note(t: &Theme, status: &Status) -> Text {
+    let (text, colour) = match status {
+        Status::NotStarted => ("Starting global capture…".to_string(), t.muted),
+        Status::Suppressing => (
+            "Raw keys are held back — the other app sees only the translation.".to_string(),
+            t.ok,
+        ),
+        Status::Observing(reason) => (
+            format!("The letters you press also reach the other app: {reason}."),
+            t.mid,
+        ),
+    };
+    small(t, &text, colour)
+}
 
-    card(ui, theme, |ui| {
-        ui.set_min_height(96.0);
-        ui.horizontal_wrapped(|ui| {
-            if output.is_empty() {
-                muted(ui, theme, "Chord something — what you write appears here.");
-            } else {
-                ui.label(
-                    egui::RichText::new(output)
-                        .font(font::mono_lg())
-                        .color(theme.text),
-                );
-            }
-        });
-    });
+fn feed(t: &Theme, lines: &[FeedLine]) -> View {
+    let mut col = view()
+        .min_w(px(200.0))
+        .gap(px(2.0))
+        .child(muted(t, "recent strokes"))
+        .child(space(4.0));
+    if lines.is_empty() {
+        col = col.child(muted(t, "—"));
+    }
+    for line in lines.iter().rev().take(6) {
+        let result = match &line.result {
+            Ok(text) if text.is_empty() => muted(t, "…"),
+            Ok(text) => mono(&format!("→ {text}"), font::MONO, t.text),
+            Err(_) => mono("→ no match", font::MONO, t.err),
+        };
+        col = col.child(
+            row()
+                .child(mono(&line.stroke, font::MONO, t.accent))
+                .child(result),
+        );
+    }
+    col
+}
 
-    ui.add_space(SPACE_MD);
-    keyboard::show(ui, theme, &pack.layout, held, &[]);
-    ui.add_space(SPACE_SM);
-    keyboard::legend(ui, theme);
-
-    // The feed sits directly under the keyboard: "what I just pressed" and
-    // "what it produced" belong next to each other.
-    ui.add_space(SPACE_MD);
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_min_width(200.0);
-            muted(ui, theme, "recent strokes");
-            ui.add_space(4.0);
-            if state.feed.is_empty() {
-                muted(ui, theme, "—");
-            }
-            for line in state.feed.iter().rev().take(6) {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(&line.stroke)
-                            .font(font::mono())
-                            .color(theme.accent),
-                    );
-                    match &line.result {
-                        Ok(text) if text.is_empty() => {
-                            muted(ui, theme, "…");
-                        }
-                        Ok(text) => {
-                            ui.label(
-                                egui::RichText::new(format!("→ {text}"))
-                                    .font(font::mono())
-                                    .color(theme.text),
-                            );
-                        }
-                        Err(_) => {
-                            ui.label(
-                                egui::RichText::new("→ no match")
-                                    .font(font::mono())
-                                    .color(theme.err),
-                            );
-                        }
-                    }
-                });
-            }
-        });
-
-        ui.add_space(SPACE_LG);
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                stat(
-                    ui,
-                    theme,
-                    &state
-                        .stats
-                        .wpm()
-                        .map(|w| format!("{w:.0}"))
-                        .unwrap_or_else(|| "—".into()),
-                    "wpm",
-                );
-                ui.add_space(SPACE_LG);
-                stat(ui, theme, &state.stats.strokes().to_string(), "strokes");
-            });
-            gap(ui);
-            if !pending.is_empty() {
-                muted(
-                    ui,
-                    theme,
-                    &format!("waiting on: {} (press space to settle)", pending.join(" / ")),
-                );
-            }
-        });
-    });
-
-    action
+fn totals(t: &Theme, stats: &SessionStats, pending: &[String]) -> View {
+    let wpm = stats
+        .wpm()
+        .map(|w| format!("{w:.0}"))
+        .unwrap_or_else(|| "—".into());
+    let mut col = view().gap(px(SPACE_SM)).child(
+        row()
+            .gap(px(SPACE_LG))
+            .items_start()
+            .child(stat(t, &wpm, "wpm"))
+            .child(stat(t, &stats.strokes().to_string(), "strokes")),
+    );
+    if !pending.is_empty() {
+        col = col.child(muted(
+            t,
+            &format!("waiting on: {} (press space to settle)", pending.join(" / ")),
+        ));
+    }
+    col.child(space(SPACE_MD))
 }

@@ -11,13 +11,20 @@
 //! Because it is keyed by the same platform-neutral names that `layout.toml`
 //! uses (`KeyQ`, `SemiColon`), it renders any pack — shipped or user-written —
 //! with no per-pack code.
+//!
+//! Keys are positioned views rather than canvas strokes: their letters are
+//! then real text, laid out by the platform with the app's font stack (kana
+//! included) and visible to accessibility and to headless tests. Each key's
+//! test id carries its state (`key-KeyS-held`).
 
 use std::collections::HashSet;
 
-use eframe::egui;
-use steno_core::{Layout, StenoKey};
+use nsh_core::prelude::*;
+use steno_core::{Bank, Layout, StenoKey};
 
-use super::theme::{blend, font, Theme, RADIUS};
+use super::theme::{blend, font, luma, Colour, Theme, RADIUS};
+use super::{label, mono, muted, row, Store};
+use crate::app::Model;
 
 /// One row of the physical keyboard. `offset` is the row's stagger, in key
 /// widths, which is what makes the drawing read as a keyboard at a glance.
@@ -51,11 +58,12 @@ const ROWS: &[Row] = &[
 
 /// Widest row, in key units — the drawing's aspect ratio.
 const COLUMNS: f32 = 12.0;
+const GAP: f32 = 4.0;
 
 /// What a key is showing right now. Ordered by visual priority: a key that is
 /// both hinted and held reads as held.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyState {
     /// Not part of this pack's chording at all.
     Inert,
     /// Chords, but idle.
@@ -66,66 +74,113 @@ enum KeyState {
     Held,
 }
 
-/// Draw the keyboard. `held` and `target` are steno key *ids*; `target` is the
-/// hint chord and may be empty.
-pub fn show(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    layout: &Layout,
-    held: &[String],
-    target: &[String],
-) -> egui::Response {
-    let gap = 4.0;
-    let unit = ((ui.available_width() - gap) / COLUMNS).clamp(24.0, 56.0);
-    let size = egui::vec2(unit * COLUMNS, unit * ROWS.len() as f32 + gap);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return response;
-    }
-
-    let painter = ui.painter();
-    let held: HashSet<&str> = held.iter().map(String::as_str).collect();
-    let target: HashSet<&str> = target.iter().map(String::as_str).collect();
-
-    for (r, row) in ROWS.iter().enumerate() {
-        for (c, physical) in row.keys.iter().enumerate() {
-            let top_left = rect.min
-                + egui::vec2(
-                    (row.offset + c as f32) * unit,
-                    r as f32 * unit,
-                );
-            let key_rect =
-                egui::Rect::from_min_size(top_left, egui::vec2(unit - gap, unit - gap));
-
-            let steno = layout
-                .steno_for(physical)
-                .and_then(|id| layout.order().iter().find(|k| k.id == id));
-            let state = match steno {
-                None => KeyState::Inert,
-                Some(k) if held.contains(k.id.as_str()) => KeyState::Held,
-                Some(k) if target.contains(k.id.as_str()) => KeyState::Hinted,
-                Some(_) => KeyState::Resting,
-            };
-            draw_key(painter, theme, key_rect, physical, steno, state, unit);
+impl KeyState {
+    fn name(self) -> &'static str {
+        match self {
+            KeyState::Inert => "inert",
+            KeyState::Resting => "rest",
+            KeyState::Hinted => "hint",
+            KeyState::Held => "held",
         }
     }
-
-    response
 }
 
-fn draw_key(
-    painter: &egui::Painter,
-    theme: &Theme,
-    rect: egui::Rect,
-    physical: &str,
-    steno: Option<&StenoKey>,
-    state: KeyState,
-    unit: f32,
-) {
-    let rounding = egui::Rounding::same(RADIUS);
-    let bank = steno.map(|k| theme.bank(k.bank));
+/// One key as drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cap {
+    pub physical: &'static str,
+    /// The steno letter and its bank, for keys that chord.
+    pub steno: Option<(String, Bank)>,
+    pub state: KeyState,
+}
 
-    let (fill, border, width) = match (state, bank) {
+/// Everything the drawing shows: one row of caps per physical row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Board {
+    pub rows: Vec<Vec<Cap>>,
+}
+
+impl Board {
+    /// `held` and `target` are steno key *ids*; `target` is the hint chord and
+    /// may be empty.
+    pub fn new(layout: &Layout, held: &[String], target: &[String]) -> Self {
+        let held: HashSet<&str> = held.iter().map(String::as_str).collect();
+        let target: HashSet<&str> = target.iter().map(String::as_str).collect();
+        let rows = ROWS
+            .iter()
+            .map(|row| {
+                row.keys
+                    .iter()
+                    .map(|physical| {
+                        let steno = layout
+                            .steno_for(physical)
+                            .and_then(|id| layout.order().iter().find(|k| k.id == id));
+                        let state = match steno {
+                            None => KeyState::Inert,
+                            Some(k) if held.contains(k.id.as_str()) => KeyState::Held,
+                            Some(k) if target.contains(k.id.as_str()) => KeyState::Hinted,
+                            Some(_) => KeyState::Resting,
+                        };
+                        Cap {
+                            physical,
+                            steno: steno.map(|k| (k.letter.clone(), k.bank)),
+                            state,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Board { rows }
+    }
+
+    #[cfg(test)]
+    pub fn state_of(&self, physical: &str) -> Option<KeyState> {
+        self.rows
+            .iter()
+            .flatten()
+            .find(|c| c.physical == physical)
+            .map(|c| c.state)
+    }
+}
+
+/// A keyboard that follows the model: `keys` picks the held and hinted steno
+/// ids. `inset` is how much narrower than the panel its container is.
+pub fn live(
+    store: Store,
+    inset: f32,
+    keys: impl Fn(&Model) -> (Vec<String>, Vec<String>) + 'static,
+) -> AnyElement {
+    let board = store.select(move |m| {
+        let (held, target) = keys(m);
+        (m.theme(), Board::new(&m.pack().layout, &held, &target))
+    });
+    dynamic(move || {
+        let (t, b) = board.get();
+        draw(&t, &b, store.width.get() - inset)
+    })
+}
+
+/// Draw `board` to fit `width`.
+pub fn draw(theme: &Theme, board: &Board, width: f32) -> View {
+    let unit = ((width - GAP) / COLUMNS).clamp(24.0, 56.0);
+    let mut surface = view()
+        .test_id("keyboard")
+        .flex_shrink_0()
+        .w(px(unit * COLUMNS))
+        .h(px(unit * ROWS.len() as f32 + GAP));
+    for (r, (row, caps)) in ROWS.iter().zip(&board.rows).enumerate() {
+        for (c, cap) in caps.iter().enumerate() {
+            let x = (row.offset + c as f32) * unit;
+            let y = r as f32 * unit;
+            surface = surface.child(key(theme, cap, x, y, unit));
+        }
+    }
+    surface
+}
+
+fn key(theme: &Theme, cap: &Cap, x: f32, y: f32, unit: f32) -> View {
+    let bank = cap.steno.as_ref().map(|(_, b)| theme.bank(*b));
+    let (fill, border, width) = match (cap.state, bank) {
         (KeyState::Inert, _) | (_, None) => (
             blend(theme.surface, theme.bg, 0.55),
             blend(theme.border, theme.bg, 0.45),
@@ -136,46 +191,53 @@ fn draw_key(
         (KeyState::Held, Some(c)) => (c, c, 2.0),
     };
 
-    painter.rect_filled(rect, rounding, fill);
-    painter.rect_stroke(rect, rounding, egui::Stroke::new(width, border));
-
     // The physical letter sits small in the corner: it's what the user hunts
     // for, but the steno letter is what they should be learning.
-    let physical_colour = match state {
+    let physical_colour = match cap.state {
         KeyState::Held => contrast_on(theme, bank.unwrap_or(theme.accent)),
         KeyState::Inert => blend(theme.muted, theme.bg, 0.45),
         _ => theme.muted,
     };
-    painter.text(
-        rect.left_top() + egui::vec2(4.0, 2.0),
-        egui::Align2::LEFT_TOP,
-        physical_label(physical),
-        egui::FontId::new((unit * 0.24).clamp(8.0, 12.0), egui::FontFamily::Monospace),
-        physical_colour,
+    let size = unit - GAP;
+    let mut v = view()
+        .test_id(&format!("key-{}-{}", cap.physical, cap.state.name()))
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .size(px(size))
+        .rounded(px(RADIUS))
+        .bg(rgb(fill))
+        .border_color(rgb(border))
+        .items_center()
+        .justify_center();
+    v = if width > 1.0 { v.border_2() } else { v.border_1() };
+    v = v.child(
+        view().absolute().left(px(4.0)).top(px(2.0)).child(mono(
+            physical_label(cap.physical),
+            (unit * 0.24).clamp(8.0, 12.0),
+            physical_colour,
+        )),
     );
 
-    let Some(key) = steno else { return };
-    let steno_colour = match state {
+    let Some((letter, _)) = &cap.steno else {
+        return v;
+    };
+    let steno_colour = match cap.state {
         KeyState::Held => contrast_on(theme, bank.unwrap_or(theme.accent)),
         KeyState::Hinted => theme.text,
         _ => bank.unwrap_or(theme.text),
     };
-    painter.text(
-        rect.center() + egui::vec2(0.0, 3.0),
-        egui::Align2::CENTER_CENTER,
-        &key.letter,
-        egui::FontId::new((unit * 0.42).clamp(12.0, 22.0), egui::FontFamily::Proportional),
-        steno_colour,
-    );
+    v.child(
+        view()
+            .mt(px(6.0))
+            .child(label(letter, (unit * 0.42).clamp(12.0, 22.0), steno_colour)),
+    )
 }
 
 /// Pick a legible foreground for a filled key.
-fn contrast_on(theme: &Theme, fill: egui::Color32) -> egui::Color32 {
-    // Rec. 601 luma is good enough to decide black-or-white on flat fills.
-    let luma =
-        0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
-    if luma > 140.0 {
-        egui::Color32::from_rgb(0x10, 0x12, 0x16)
+fn contrast_on(theme: &Theme, fill: Colour) -> Colour {
+    if luma(fill) > 140.0 {
+        0x101216
     } else {
         theme.text
     }
@@ -217,51 +279,80 @@ pub fn unrendered_keys(layout: &Layout) -> Vec<&StenoKey> {
 }
 
 /// A colour key for the three banks, so the keyboard's colouring is decodable.
-pub fn legend(ui: &mut egui::Ui, theme: &Theme) {
-    ui.horizontal(|ui| {
-        for (colour, label) in [
-            (theme.left, "left hand"),
-            (theme.mid, "vowels"),
-            (theme.right, "right hand"),
-        ] {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, egui::Rounding::same(2.0), colour);
-            ui.label(egui::RichText::new(label).font(font::small()).color(theme.muted));
-            ui.add_space(6.0);
-        }
-    });
+pub fn legend(theme: &Theme) -> View {
+    let mut r = row();
+    for (colour, name) in [
+        (theme.left, "left hand"),
+        (theme.mid, "vowels"),
+        (theme.right, "right hand"),
+    ] {
+        r = r.child(
+            row()
+                .gap(px(4.0))
+                .mr(px(6.0))
+                .child(view().size(px(9.0)).rounded(px(2.0)).bg(rgb(colour)))
+                .child(muted(theme, name)),
+        );
+    }
+    r
 }
 
 /// Render a stroke with each letter in its bank's colour, e.g. `KAT` as a blue
 /// K, an amber A and a teal T — the same colours the keyboard uses, so the
-/// hint and the keys agree at a glance.
-///
-/// This produces one `LayoutJob` rather than a row of chip widgets on purpose:
-/// a row of widgets always fills the available width, so it cannot be centred
-/// under a centred prompt. A single label can.
-pub fn stroke_label(ui: &mut egui::Ui, theme: &Theme, layout: &Layout, stroke: &str) {
-    let font = font::mono_lg();
+/// hint and the keys agree at a glance. The row shrink-wraps, so a centring
+/// parent centres it.
+pub fn stroke_label(theme: &Theme, layout: &Layout, stroke: &str) -> View {
     let Some(ids) = steno_core::parse_stroke(layout.order(), stroke) else {
         // An unparseable stroke still has to be readable; show it verbatim.
-        ui.label(egui::RichText::new(stroke).font(font).color(theme.muted));
-        return;
+        return view().child(mono(stroke, font::MONO_LG, theme.muted));
     };
-
-    let mut job = egui::text::LayoutJob::default();
-    for (i, id) in ids.iter().enumerate() {
+    let mut r = view().flex_row().gap(px(6.0));
+    for id in &ids {
         let Some(key) = layout.order().iter().find(|k| &k.id == id) else {
             continue;
         };
-        job.append(
-            &key.letter,
-            if i == 0 { 0.0 } else { 6.0 },
-            egui::TextFormat {
-                font_id: font.clone(),
-                color: theme.bank(key.bank),
-                ..Default::default()
-            },
-        );
+        r = r.child(mono(&key.letter, font::MONO_LG, theme.bank(key.bank)));
     }
-    ui.label(job);
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> Layout {
+        steno_core::defaults::EMBEDDED
+            .iter()
+            .find(|p| p.code == "en-beginner")
+            .expect("shipped pack")
+            .load()
+            .expect("parses")
+            .layout
+    }
+
+    #[test]
+    fn held_outranks_hinted_and_unbound_keys_are_inert() {
+        let layout = layout();
+        let s = layout.steno_for("KeyA").expect("KeyA chords").to_string();
+        let board = Board::new(&layout, std::slice::from_ref(&s), std::slice::from_ref(&s));
+        assert_eq!(board.state_of("KeyA"), Some(KeyState::Held));
+
+        let board = Board::new(&layout, &[], std::slice::from_ref(&s));
+        assert_eq!(board.state_of("KeyA"), Some(KeyState::Hinted));
+
+        let unbound = ROWS
+            .iter()
+            .flat_map(|r| r.keys.iter())
+            .find(|p| layout.steno_for(p).is_none());
+        if let Some(p) = unbound {
+            assert_eq!(board.state_of(p), Some(KeyState::Inert));
+        }
+    }
+
+    #[test]
+    fn every_physical_row_is_drawn() {
+        let board = Board::new(&layout(), &[], &[]);
+        let counts: Vec<usize> = board.rows.iter().map(Vec::len).collect();
+        assert_eq!(counts, vec![12, 11, 10]);
+    }
 }

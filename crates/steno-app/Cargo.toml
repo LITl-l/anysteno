@@ -1,6 +1,6 @@
 [package]
 name = "steno-app"
-description = "anysteno GUI: egui front-end, key-suppressing global capture, and text injection"
+description = "anysteno GUI: nsh native front-end, key-suppressing global capture, and text injection"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,8 +24,7 @@ suppress = ["rdev/unstable_grab"]
 steno-core = { path = "../steno-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui = "0.29"
+nsh-core = "0.8.1"
 rdev = "0.5"
 # `xdo` is X11; `wayland` adds the virtual-keyboard protocol so text injection
 # also reaches native Wayland clients. enigo tries every enabled backend and
@@ -40,7 +39,21 @@ directories = "5"
 crossbeam-channel = "0.5"
 anyhow = "1"
 
+# Each desktop draws with its own nsh backend. Default features are off: they
+# bundle the QuickJS host, editors, plots and media this all-Rust app never
+# loads.
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.8.1", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.8.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.8.1", default-features = false }
+
 [dev-dependencies]
-# The rasterizer egui itself uses. Asserting coverage through it (rather than
-# through the font's cmap) is what proves a glyph will actually be drawn.
+nsh-testing = { version = "0.8.1", default-features = false }
+nsh-engine = { version = "0.8.1", default-features = false }
+# Demands an outline, not merely a cmap entry: a glyph that parses but has no
+# outline is drawn as blank space by the platform text engines too.
 ab_glyph = "0.2"

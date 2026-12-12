@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Linux builds inside the flake's dev shell: it pins GTK 4 (nsh needs
+  # >= 4.14, newer than many distro images ship) and every system library rdev,
+  # enigo and libevdev link against.
+  linux:
+    name: build + test (ubuntu-latest, nix)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-cargo-${{ hashFiles('Cargo.lock', 'flake.lock') }}
+          restore-keys: linux-cargo-
+      - name: Lint this workflow
+        run: nix develop -c actionlint
+      - name: Build
+        run: nix develop -c cargo build --workspace --release --locked
+      - name: Test
+        run: nix develop -c cargo test --workspace --locked
+
+  desktop:
+    name: build + test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # nsh's Windows backend generates bindings with bindgen; the runner ships
+      # LLVM but does not export its libclang location.
+      - name: Point bindgen at LLVM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Build
+        run: cargo build --workspace --release --locked
+      - name: Test
+        run: cargo test --workspace --locked

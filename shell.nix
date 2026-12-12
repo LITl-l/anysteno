@@ -4,10 +4,17 @@
 { pkgs ? import <nixpkgs> { } }:
 
 let
-  # System libraries for eframe/egui (GL, X11/wayland), rdev (X11 XInput/XTest,
+  # System libraries for nsh (GTK >= 4.14, Pango, cairo), rdev (X11 XInput/XTest,
   # and libevdev for the key-suppressing grab backend), and enigo
   # (X11 XTest / libxdo) on Linux.
   linuxLibs = with pkgs; [
+    gtk4
+    glib
+    pango
+    cairo
+    gdk-pixbuf
+    graphene
+    harfbuzz
     libevdev
     xorg.libX11
     xorg.libXcursor
@@ -27,7 +34,7 @@ let
 in
 pkgs.mkShell {
   inherit buildInputs;
-  nativeBuildInputs = with pkgs; [ rustc cargo rustfmt clippy pkg-config ];
+  nativeBuildInputs = with pkgs; [ rustc cargo rustfmt clippy pkg-config rustPlatform.bindgenHook ];
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath buildInputs;
   shellHook = ''echo "anysteno dev shell — $(rustc --version)"'';
 }

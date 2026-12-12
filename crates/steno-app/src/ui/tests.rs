@@ -1,0 +1,338 @@
+//! Each screen, driven headlessly through nsh's test driver: the real root
+//! component on a real engine, with presses, typing and key events, but no
+//! window. One throwaway config profile per test, under `target/`.
+//!
+//! The driver's simulated keyboard presses and releases each key in one step
+//! and reports no physical `code`, so a test can play single-key strokes only
+//! (the app then reads the printed key). Multi-key chords and held-key
+//! highlighting are covered against the model below.
+
+use std::path::PathBuf;
+
+use nsh_core::platform::{Idiom, Os};
+use nsh_core::prelude::*;
+use nsh_engine::EngineConfig;
+use nsh_testing::Headless;
+use steno_core::{Curriculum, Pack};
+
+use super::keyboard::{Board, KeyState};
+use crate::app::{boot, Model};
+use crate::state::{Paths, Settings};
+use crate::ui::theme::ThemeMode;
+
+// --- harness -------------------------------------------------------------------
+
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A fresh profile directory, optionally seeded with `settings.json`.
+fn profile(name: &str, settings: Option<&str>) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/headless")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("profile dir");
+    if let Some(json) = settings {
+        std::fs::write(dir.join("settings.json"), json).expect("seed settings");
+    }
+    dir
+}
+
+/// Settings for a returning user on `screen` with the English pack.
+fn returning(screen: &str) -> String {
+    format!(
+        r#"{{"pack_code":"en-beginner","mode":"InApp","enabled":true,"onboarded":true,"screen":"{screen}"}}"#
+    )
+}
+
+fn start(dir: &PathBuf) -> Headless {
+    let mut config = EngineConfig::new(super::root(dir.to_string_lossy().into_owned()));
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    config.viewport = size(px(980.0), px(760.0));
+    let mut app = Headless::start(config).expect("engine starts");
+    app.first_render().expect("first render");
+    app
+}
+
+fn saved(dir: &PathBuf) -> Settings {
+    Paths::at(dir.clone()).load_settings()
+}
+
+fn english() -> Pack {
+    steno_core::defaults::EMBEDDED
+        .iter()
+        .find(|p| p.code == "en-beginner")
+        .expect("shipped pack")
+        .load()
+        .expect("parses")
+}
+
+/// The key a test presses to play the single-key stroke `stroke`, if it is one
+/// whose physical key prints a letter.
+fn single_key(pack: &Pack, stroke: &str) -> Option<String> {
+    let ids = steno_core::parse_stroke(pack.layout.order(), stroke)?;
+    let [id] = ids.as_slice() else { return None };
+    pack.layout
+        .physical_keys_for(id)
+        .into_iter()
+        .filter_map(|p| p.strip_prefix("Key"))
+        .map(|letter| letter.to_ascii_lowercase())
+        .min()
+}
+
+/// The physical keys a stroke's first chord lights up.
+fn chord_keys(pack: &Pack, stroke: &str) -> Vec<String> {
+    let ids = steno_core::parse_stroke(pack.layout.order(), stroke).expect("stroke parses");
+    let mut keys: Vec<String> = ids
+        .iter()
+        .flat_map(|id| pack.layout.physical_keys_for(id))
+        .map(str::to_string)
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn count(app: &Headless, selector: &str) -> usize {
+    app.screen().count(selector).expect("selector parses")
+}
+
+// --- one test per screen ---------------------------------------------------------
+
+#[test]
+fn onboarding_shows_a_live_chord_and_hands_over_to_learn() {
+    let dir = profile("onboarding", None);
+    let mut app = start(&dir);
+
+    app.wait_for("Welcome to anysteno").unwrap();
+    assert!(app.shows("Press keys together, not one at a time"));
+    assert!(app.shows("Try it:"));
+    // The demo chord is outlined on the keyboard.
+    let hinted: usize = Board::new(&english().layout, &[], &[])
+        .rows
+        .iter()
+        .flatten()
+        .map(|cap| count(&app, &format!("id:key-{}-hint", cap.physical)))
+        .sum();
+    assert!(hinted >= 2, "a chord has at least two keys outlined, saw {hinted}");
+
+    app.press("Start the first lesson").unwrap();
+    app.wait_for("English (Beginner) — lessons").unwrap();
+    let s = saved(&dir);
+    assert!(s.onboarded, "dismissing the walkthrough is remembered");
+}
+
+#[test]
+fn learn_drill_judges_a_stroke_and_escape_leaves_it() {
+    let dir = profile("learn", Some(&returning("Learn")));
+    let mut app = start(&dir);
+    let pack = english();
+    let lesson = Curriculum::derive(&pack).get(0).expect("a first lesson").clone();
+    let first = lesson.items.first().expect("lesson has items").clone();
+
+    app.wait_for("English (Beginner) — lessons").unwrap();
+    assert!(app.shows("next up"));
+    app.press("id:start-lesson-0").unwrap();
+    app.wait_for(&format!("word 1 of {}", lesson.items.len())).unwrap();
+    assert!(app.shows(&first.text), "the prompt shows the word to chord");
+    assert!(app.shows("chord the word above"));
+
+    match first.strokes.first().and_then(|s| single_key(&pack, s)) {
+        Some(key) if first.strokes.len() == 1 => {
+            app.press_key(&key).unwrap();
+            app.wait_for("Correct").unwrap();
+            app.wait_for(&format!("word 2 of {}", lesson.items.len())).unwrap();
+        }
+        _ => {
+            // Not playable as one key: any other key is a miss, which reveals
+            // the hint rather than advancing.
+            app.press_key("z").unwrap();
+            app.wait_for("1 try on this word").unwrap();
+        }
+    }
+
+    app.press_key("escape").unwrap();
+    app.wait_for("English (Beginner) — lessons").unwrap();
+}
+
+#[test]
+fn practice_feeds_strokes_and_clears() {
+    let dir = profile("practice", Some(&returning("Practice")));
+    let mut app = start(&dir);
+    let pack = english();
+
+    app.wait_for("recent strokes").unwrap();
+    assert!(app.shows("Type here"));
+    assert!(app.shows("Chord something — what you write appears here."));
+
+    // What the engine makes of the key the test plays.
+    let mut engine = steno_core::Engine::new(pack.clone());
+    engine.on_key(&steno_core::KeyEvent::down("KeyA"));
+    let stroke = engine
+        .on_key(&steno_core::KeyEvent::up("KeyA"))
+        .stroke
+        .expect("a released key completes a stroke");
+
+    app.press_key("a").unwrap();
+    app.wait_for(&stroke).unwrap();
+    assert!(app.shows("1"), "the stroke counter moved");
+
+    app.press("Clear").unwrap();
+    app.wait_for("Chord something — what you write appears here.").unwrap();
+    app.wait_for("—").unwrap();
+}
+
+#[test]
+fn lookup_finds_a_word_and_paints_its_chord() {
+    let dir = profile("lookup", Some(&returning("Dictionary")));
+    let mut app = start(&dir);
+    let pack = english();
+
+    app.wait_for("Dictionary").unwrap();
+    assert!(app.shows("87 entries in “English (Beginner)”. Search by word or by stroke."));
+
+    app.type_text("id:search", "cat").unwrap();
+    app.wait_for("KAT").unwrap();
+    // Typing in the search box is text, not chords: nothing was translated.
+    assert_eq!(saved(&dir).screen, crate::state::Screen::Dictionary);
+
+    app.press("text:cat").unwrap();
+    app.wait_for("id:chord").unwrap();
+    for key in chord_keys(&pack, "KAT") {
+        assert_eq!(count(&app, &format!("id:key-{key}-hint")), 1, "{key} is outlined");
+    }
+
+    app.press("Clear").unwrap();
+    app.wait_for_gone("text:Clear", SETTLE)
+        .unwrap();
+}
+
+#[test]
+fn settings_changes_apply_and_reach_disk() {
+    let dir = profile("settings", Some(&returning("Settings")));
+    let mut app = start(&dir);
+
+    app.wait_for("Language").unwrap();
+    assert!(app.shows("Packs on disk"));
+    assert!(app.shows("all loaded"));
+
+    app.press("Light").unwrap();
+    app.wait_until("theme saved", SETTLE, |_| saved(&dir).theme == ThemeMode::Light)
+        .unwrap();
+
+    app.press("Translate chords").unwrap();
+    app.wait_for("translation off").unwrap();
+    assert!(!saved(&dir).enabled);
+
+    app.press("id:pack-menu").unwrap();
+    app.wait_for("日本語 (Beginner)").unwrap();
+    app.press("text:日本語 (Beginner)").unwrap();
+    app.wait_until("pack saved", SETTLE, |_| saved(&dir).pack_code == "ja-beginner")
+        .unwrap();
+}
+
+#[test]
+fn keyboard_view_shows_resting_keys_and_navigation_switches_screens() {
+    let dir = profile("keyboard", Some(&returning("Practice")));
+    let mut app = start(&dir);
+    let pack = english();
+
+    app.wait_for("left hand").unwrap();
+    assert!(app.shows("vowels") && app.shows("right hand"), "legend");
+    let board = Board::new(&pack.layout, &[], &[]);
+    for cap in board.rows.iter().flatten() {
+        let state = if cap.steno.is_some() { "rest" } else { "inert" };
+        assert_eq!(
+            count(&app, &format!("id:key-{}-{state}", cap.physical)),
+            1,
+            "{} is drawn {state}",
+            cap.physical
+        );
+    }
+    // Steno letters are drawn on the keys that chord.
+    for (letter, _) in board.rows.iter().flatten().filter_map(|c| c.steno.clone()) {
+        assert!(app.shows(&letter), "{letter} is printed on its key");
+    }
+
+    app.press("Dictionary").unwrap();
+    app.wait_for("id:search").unwrap();
+    assert_eq!(count(&app, "id:keyboard"), 0, "no keyboard until a word is chosen");
+}
+
+// --- the model, for what the driver's keyboard cannot play ----------------------
+
+fn model(name: &str, screen: &str) -> Model {
+    let dir = profile(name, Some(&returning(screen)));
+    Model::new(boot(Paths::at(dir)))
+}
+
+#[test]
+fn held_keys_light_up_until_the_chord_is_released() {
+    let mut m = model("model-held", "Practice");
+    assert!(m.key("KeyA", "a", true, false));
+    assert!(m.key("KeyK", "k", true, false));
+    let board = Board::new(&m.pack().layout, &m.held(), &[]);
+    assert_eq!(board.state_of("KeyA"), Some(KeyState::Held));
+    assert_eq!(board.state_of("KeyK"), Some(KeyState::Held));
+
+    m.key("KeyA", "a", false, false);
+    m.key("KeyK", "k", false, false);
+    let board = Board::new(&m.pack().layout, &m.held(), &[]);
+    assert_eq!(board.state_of("KeyA"), Some(KeyState::Resting));
+    assert_eq!(m.practice.feed.len(), 1, "one chord, one stroke");
+}
+
+#[test]
+fn every_one_stroke_word_chord_writes_its_word() {
+    let mut m = model("model-chord", "Practice");
+    let pack = m.pack().clone();
+    let chords: Vec<(String, String)> = pack
+        .dict
+        .entries()
+        .filter(|(s, w)| !s.contains('/') && w.len() > 1 && chord_keys(&pack, s).len() >= 2)
+        .map(|(s, w)| (s.to_string(), w.to_string()))
+        .collect();
+    assert!(!chords.is_empty(), "the shipped pack has word chords");
+
+    for (stroke, word) in chords {
+        m.clear_output();
+        // Hold the chord's keys (one physical key per steno key) as the
+        // window reports them, then release, then settle with Space.
+        let ids = steno_core::parse_stroke(pack.layout.order(), &stroke).unwrap();
+        let codes: Vec<&str> = ids
+            .iter()
+            .map(|id| dom_code(pack.layout.physical_keys_for(id)[0]))
+            .collect();
+        for code in &codes {
+            m.key(code, "", true, false);
+        }
+        for code in &codes {
+            m.key(code, "", false, false);
+        }
+        m.key("Space", " ", true, false);
+        assert_eq!(m.output(), word, "{stroke} via {codes:?}");
+    }
+}
+
+/// The DOM `KeyboardEvent.code` a backend reports for a layout key name.
+fn dom_code(layout_name: &str) -> &str {
+    match layout_name {
+        "SemiColon" => "Semicolon",
+        "LeftBracket" => "BracketLeft",
+        "RightBracket" => "BracketRight",
+        "BackSlash" => "Backslash",
+        "Dot" => "Period",
+        other => other,
+    }
+}
+
+#[test]
+fn typing_in_a_field_never_chords() {
+    let mut m = model("model-typing", "Practice");
+    m.typing = true;
+    assert!(!m.key("KeyA", "a", true, false));
+    assert!(m.held().is_empty());
+
+    // Leaving the screen takes the field with it, focus report or not.
+    m.navigate(crate::state::Screen::Learn);
+    assert!(m.wants_keys());
+}

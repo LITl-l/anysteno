@@ -3,11 +3,11 @@
 //! will hold nothing and see nothing. This screen exists to say that once, with
 //! the keyboard right there, before handing over to the first lesson.
 
-use eframe::egui;
+use nsh_core::prelude::*;
 use steno_core::{Curriculum, LessonItem, Pack};
 
 use super::theme::{font, Theme, SPACE_MD, SPACE_SM};
-use super::{card, heading, keyboard, muted};
+use super::{body, button, card, heading, keyboard, label, muted, row, space, Store};
 
 /// Pick something to demonstrate with.
 ///
@@ -36,98 +36,85 @@ fn example(pack: &Pack, curriculum: &Curriculum) -> Option<LessonItem> {
         .cloned()
 }
 
-/// Draw the walkthrough. Returns `true` when the user dismisses it.
-pub fn show(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    pack: &Pack,
-    curriculum: &Curriculum,
-    held: &[String],
-) -> bool {
-    let mut done = false;
-    let demo = example(pack, curriculum);
+/// What the walkthrough shows, apart from the live keyboard.
+#[derive(Clone, PartialEq)]
+struct Onboarding {
+    theme: Theme,
+    demo: Option<LessonItem>,
+    undo_stroke: String,
+}
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.label(
-                egui::RichText::new("Welcome to anysteno")
-                    .font(font::display())
-                    .color(theme.text),
+/// The walkthrough. Its button dismisses it for good.
+pub fn page_view(store: Store) -> impl IntoElement {
+    let page = store.select(|m| Onboarding {
+        theme: m.theme(),
+        demo: example(m.pack(), &m.curriculum),
+        undo_stroke: m.pack().undo_stroke.clone(),
+    });
+    scroll().flex_1().child(dynamic(move || {
+        let p = page.get();
+        let t = p.theme;
+        let mut col = view()
+            .gap(px(SPACE_MD))
+            .child(
+                view()
+                    .items_center()
+                    .child(label("Welcome to anysteno", font::DISPLAY, t.text))
+                    .child(muted(
+                        &t,
+                        "Stenography on the keyboard you already own — no machine required.",
+                    )),
+            )
+            .child(
+                card(&t)
+                    .child(heading(&t, "Press keys together, not one at a time"))
+                    .child(body(
+                        &t,
+                        "A whole word is one chord. Hold all of its keys down at once and let go — \
+                         the word appears when the last key comes up. Staggered presses still count \
+                         as one chord, so you don't have to be precise.",
+                    )),
             );
-            muted(
-                ui,
-                theme,
-                "Stenography on the keyboard you already own — no machine required.",
+
+        if let Some(item) = p.demo.clone() {
+            let ids_item = item.clone();
+            col = col.child(
+                card(&t)
+                    .child(
+                        row()
+                            .child(heading(&t, "Try it:"))
+                            .child(label(&item.text, font::HEADING, t.accent))
+                            .child(muted(&t, "— hold the outlined keys, then release")),
+                    )
+                    .child(keyboard::live(store, 2.0 * SPACE_MD + 2.0, move |m| {
+                        let ids = ids_item
+                            .strokes
+                            .first()
+                            .and_then(|s| steno_core::parse_stroke(m.pack().layout.order(), s))
+                            .unwrap_or_default();
+                        (m.held(), ids)
+                    }))
+                    .child(keyboard::legend(&t)),
             );
-        });
-
-        ui.add_space(SPACE_MD);
-
-        card(ui, theme, |ui| {
-            heading(ui, theme, "Press keys together, not one at a time");
-            ui.add_space(SPACE_SM);
-            ui.label(
-                egui::RichText::new(
-                    "A whole word is one chord. Hold all of its keys down at once and let go — \
-                     the word appears when the last key comes up. Staggered presses still count \
-                     as one chord, so you don't have to be precise.",
-                )
-                .font(font::body())
-                .color(theme.text),
-            );
-        });
-
-        ui.add_space(SPACE_MD);
-
-        if let Some(item) = &demo {
-            card(ui, theme, |ui| {
-                ui.horizontal(|ui| {
-                    heading(ui, theme, "Try it:");
-                    ui.label(
-                        egui::RichText::new(&item.text)
-                            .font(font::heading())
-                            .color(theme.accent),
-                    );
-                    muted(ui, theme, "— hold the outlined keys, then release");
-                });
-                ui.add_space(SPACE_SM);
-                let ids = item
-                    .strokes
-                    .first()
-                    .and_then(|s| steno_core::parse_stroke(pack.layout.order(), s))
-                    .unwrap_or_default();
-                keyboard::show(ui, theme, &pack.layout, held, &ids);
-                ui.add_space(SPACE_SM);
-                keyboard::legend(ui, theme);
-            });
-
-            ui.add_space(SPACE_MD);
         }
 
-        card(ui, theme, |ui| {
-            for line in [
-                format!(
-                    "The “{}” chord undoes the last word — it's your backspace.",
-                    pack.undo_stroke
-                ),
-                "Learn drills you word by word. Practice is a free page to write on.".to_string(),
-            ] {
-                ui.label(
-                    egui::RichText::new(format!("· {line}"))
-                        .font(font::body())
-                        .color(theme.text),
-                );
-            }
-        });
+        let mut tips = card(&t);
+        for line in [
+            format!(
+                "The “{}” chord undoes the last word — it's your backspace.",
+                p.undo_stroke
+            ),
+            "Learn drills you word by word. Practice is a free page to write on.".to_string(),
+        ] {
+            tips = tips.child(body(&t, &format!("· {line}")));
+        }
+        col = col.child(tips);
 
-        ui.add_space(SPACE_MD);
-        ui.vertical_centered(|ui| {
-            if ui.button("Start the first lesson").clicked() {
-                done = true;
-            }
-        });
-        ui.add_space(SPACE_SM);
-    });
-
-    done
+        col.child(
+            view().items_center().child(button(&t, "Start the first lesson", move || {
+                store.write(|m| m.finish_onboarding())
+            })),
+        )
+        .child(space(SPACE_SM))
+    }))
 }
