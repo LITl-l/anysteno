@@ -15,7 +15,7 @@ is identical on every OS.
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│ steno-app (egui)   screens · keyboard view · routing      │
+│ steno-app (nsh)    screens · keyboard view · routing      │
 ├──────────────────────────────────────────────────────────┤
 │ platform           capture (rdev grab/listen) · inject     │  thin OS shims
 │                    (enigo: X11 + Wayland)                  │
@@ -71,7 +71,7 @@ screen. `steno-core` depends on nothing but `serde`.
 ## Data flow
 
 ```
-egui events (window focused) ─┐
+nsh events (window focused)  ─┐
 rdev grab   (keys consumed)  ─┼─▶ engine.on_key ─▶ EngineOutput ─▶ [StenoEvent]
 rdev listen (keys observed)  ─┘                                         │
                                         ┌───────────────────────────────┴──┐
@@ -122,7 +122,7 @@ marked wrong.
   deliberately **single-stroke only** so common words fire instantly (a word that
   is also the prefix of a multi-stroke entry must wait one stroke — avoided by
   design). Multi-stroke support still exists and is unit-tested.
-- **Two input paths, one engine.** In-app reads egui's key events (no OS
+- **Two input paths, one engine.** In-app reads the nsh window's key events (no OS
   permission, no double-typing because no text widget is focused); system-wide
   reads a global `rdev` capture thread and injects via `enigo`.
 - **Suppression by grabbing, with observing as the fallback.** `rdev::grab`
@@ -158,8 +158,9 @@ marked wrong.
   punctuation, hiragana, katakana, and the kanji the shipped pack's metadata
   uses) makes Japanese work on a machine with no fonts installed. A full CJK
   face is several times the size of the whole binary, so a system font is still
-  preferred when present and is registered ahead of the subset. A unit test
-  asserts, through the same rasterizer egui uses, that every character the
+  used for anything the subset lacks (kanji), through the platform's font
+  fallback. A unit test
+  asserts, through a rasterizer that demands outlines, that every character the
   shipped packs can emit actually has an outline.
 
 ## Testing
@@ -202,7 +203,7 @@ when grab refuses, and the wording shown for each failure.
 ## Build
 
 A Nix `shell.nix`/`flake.nix` provides the Rust toolchain and the Linux system
-libraries (X11/Wayland/GL for egui, XTest for rdev/enigo, and `libevdev` for the
+libraries (GTK >= 4.14 for nsh, XTest for rdev/enigo, and `libevdev` for the
 suppressing capture backend). Release profile is
 tuned for size (`opt-level="z"`, LTO, `strip`, `panic="abort"`): ~5.2 MB single
 binary.

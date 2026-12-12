@@ -1,25 +1,29 @@
-//! The egui application: input routing, output routing, and screen dispatch.
+//! The application model: input routing, output routing, and every action the
+//! screens can take. It knows nothing about the UI toolkit.
 //!
 //! Two input paths feed the same `steno_core::Engine`:
-//!   * **In-app** reads egui's own key events (window focused).
+//!   * **In-app** reads the window's own key events (window focused).
 //!   * **System-wide** reads the global capture channel and injects text.
 //!
 //! Everything the engine produces is normalised into [`StenoEvent`]s, which the
 //! active screen consumes. Screens therefore never touch the engine, the
 //! capture thread or the injector — they see a list of things that happened.
+//!
+//! The UI keeps one `Model` on its engine thread and re-reads it after every
+//! change (`ui::Store`); key events and a capture poll timer are the only
+//! things that drive it besides button presses.
 
-use eframe::egui;
-use steno_core::{Curriculum, Engine, KeyEvent, Pack, ReverseIndex, Translation};
+use steno_core::{Curriculum, Engine, Entry, KeyEvent, Pack, ReverseIndex, Translation};
 
 use crate::platform::capture;
 use crate::platform::inject::Injector;
-use crate::platform::keymap::egui_key_name;
+use crate::platform::keymap::{is_space, nsh_key_name};
 use crate::state::{load_packs, Mode, Paths, Screen, Settings};
 use crate::ui::learn::LearnState;
 use crate::ui::lookup::LookupState;
 use crate::ui::practice::PracticeState;
-use crate::ui::theme::{font, Theme, ThemeMode, SPACE_MD, SPACE_SM};
-use crate::ui::{learn, lookup, onboarding, practice, settings as settings_ui};
+use crate::ui::theme::{Theme, ThemeMode};
+use crate::ui::{learn, practice};
 
 /// Something the engine produced, in the order it happened.
 #[derive(Debug, Clone)]
@@ -35,7 +39,7 @@ pub enum StenoEvent {
 }
 
 /// Everything read from disk before the window opens, so the saved window size
-/// can be applied to the viewport.
+/// can be applied to the window rather than resizing visibly after it shows.
 pub struct Boot {
     pub paths: Paths,
     pub settings: Settings,
@@ -44,8 +48,7 @@ pub struct Boot {
 }
 
 /// Load config and packs.
-pub fn boot() -> Boot {
-    let paths = Paths::resolve();
+pub fn boot(paths: Paths) -> Boot {
     paths.seed_default_packs();
     let settings = paths.load_settings();
     let (packs, warnings) = load_packs(&paths.packs_dir);
@@ -57,17 +60,17 @@ pub fn boot() -> Boot {
     }
 }
 
-pub struct StenoApp {
-    paths: Paths,
-    settings: Settings,
+pub struct Model {
+    pub paths: Paths,
+    pub settings: Settings,
     engine: Engine,
-    packs: Vec<Pack>,
+    pub packs: Vec<Pack>,
     /// Pack-loading problems, surfaced in Settings rather than discarded.
-    warnings: Vec<String>,
+    pub warnings: Vec<String>,
 
     /// Derived from the active pack; rebuilt when the pack changes.
-    curriculum: Curriculum,
-    index: ReverseIndex,
+    pub curriculum: Curriculum,
+    pub index: ReverseIndex,
 
     capture: Option<capture::Capture>,
     injector: Option<Injector>,
@@ -76,22 +79,23 @@ pub struct StenoApp {
     /// exactly what was written.
     output: Vec<String>,
 
-    learn: LearnState,
-    practice: PracticeState,
-    lookup: LookupState,
+    pub learn: LearnState,
+    pub practice: PracticeState,
+    pub lookup: LookupState,
 
-    theme: Theme,
-    applied_theme: Option<ThemeMode>,
-    fonts_ready: bool,
-    font_status: String,
-    status: String,
-    /// Latest window size, written back to settings when eframe saves.
+    pub font_status: String,
+    pub status: String,
+    /// A text field has the keyboard: chording into a search box would make
+    /// it unusable, so the engine leaves keys alone meanwhile.
+    pub typing: bool,
+    /// Latest window size, and the one last written to settings.
     window_size: Option<[f32; 2]>,
+    saved_window: Option<[f32; 2]>,
     /// Something changed that must reach disk.
     dirty: bool,
 }
 
-impl StenoApp {
+impl Model {
     pub fn new(boot: Boot) -> Self {
         let Boot {
             paths,
@@ -110,7 +114,7 @@ impl StenoApp {
         let index = ReverseIndex::build(&active.dict);
         let mut engine = Engine::new(active);
         engine.set_enabled(settings.enabled);
-        let theme = Theme::new(settings.theme);
+        let saved_window = settings.window;
 
         Self {
             paths,
@@ -126,25 +130,99 @@ impl StenoApp {
             learn: LearnState::default(),
             practice: PracticeState::default(),
             lookup: LookupState::default(),
-            theme,
-            applied_theme: None,
-            fonts_ready: false,
-            font_status: String::new(),
+            font_status: crate::fonts::status(),
             status: String::new(),
+            typing: false,
             window_size: None,
+            saved_window,
             dirty: false,
+        }
+    }
+
+    // --- reads ----------------------------------------------------------
+
+    pub fn pack(&self) -> &Pack {
+        self.engine.pack()
+    }
+
+    pub fn theme(&self) -> Theme {
+        Theme::new(self.settings.theme)
+    }
+
+    /// Steno ids of the keys held right now.
+    pub fn held(&self) -> Vec<String> {
+        self.engine.held_steno_ids()
+    }
+
+    /// Strokes the translator is still deciding about.
+    pub fn pending(&self) -> Vec<String> {
+        self.engine.pending().to_vec()
+    }
+
+    /// Everything written on the Practice screen.
+    pub fn output(&self) -> String {
+        self.output.concat()
+    }
+
+    pub fn onboarding(&self) -> bool {
+        !self.settings.onboarded
+    }
+
+    /// Whether key events drive the engine rather than the widgets.
+    pub fn wants_keys(&self) -> bool {
+        !self.typing && (self.onboarding() || self.settings.screen.captures_keys())
+    }
+
+    /// Whether input comes from the global capture rather than the window.
+    pub fn system_wide(&self) -> bool {
+        !self.onboarding()
+            && self.settings.screen == Screen::Practice
+            && self.settings.mode == Mode::SystemWide
+    }
+
+    /// What to tell the user about key suppression.
+    pub fn suppression_status(&self) -> capture::Status {
+        match &self.capture {
+            None => capture::Status::NotStarted,
+            Some(c) => c.status(),
+        }
+    }
+
+    // --- persistence ----------------------------------------------------
+
+    /// Write settings if anything asked for it. Called after every change.
+    pub fn persist_if_dirty(&mut self) {
+        if self.dirty {
+            self.persist();
         }
     }
 
     fn persist(&mut self) {
         if let Some(size) = self.window_size {
             self.settings.window = Some(size);
+            self.saved_window = Some(size);
         }
         self.paths.save_settings(&self.settings);
         self.dirty = false;
     }
 
-    fn set_pack(&mut self, index: usize) {
+    /// Record the window's size; it reaches disk with the next save rather
+    /// than on every resize step.
+    pub fn set_window_size(&mut self, size: [f32; 2]) {
+        self.window_size = Some(size);
+    }
+
+    /// Periodic save of the window size, the counterpart of eframe's periodic
+    /// `save`: only writes when the size actually moved.
+    pub fn save_window_if_changed(&mut self) {
+        if self.window_size.is_some() && self.window_size != self.saved_window {
+            self.persist();
+        }
+    }
+
+    // --- packs ----------------------------------------------------------
+
+    pub fn set_pack(&mut self, index: usize) {
         let Some(pack) = self.packs.get(index).cloned() else {
             return;
         };
@@ -159,7 +237,7 @@ impl StenoApp {
         self.dirty = true;
     }
 
-    fn reload_packs(&mut self) {
+    pub fn reload_packs(&mut self) {
         let (packs, warnings) = load_packs(&self.paths.packs_dir);
         self.packs = packs;
         self.warnings = warnings;
@@ -170,6 +248,93 @@ impl StenoApp {
             .unwrap_or(0);
         self.set_pack(index);
         self.status = format!("reloaded {} pack(s)", self.packs.len());
+    }
+
+    // --- screen and settings actions -------------------------------------
+
+    pub fn navigate(&mut self, screen: Screen) {
+        // A text field on the screen being left goes with it, and may not
+        // report losing the focus as it unmounts.
+        self.typing = false;
+        if self.settings.screen != screen {
+            self.settings.screen = screen;
+            self.dirty = true;
+        }
+    }
+
+    pub fn finish_onboarding(&mut self) {
+        self.settings.onboarded = true;
+        self.settings.screen = Screen::Learn;
+        self.dirty = true;
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        if self.settings.mode != mode {
+            self.settings.mode = mode;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        if self.settings.theme != theme {
+            self.settings.theme = theme;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_show_hints(&mut self, on: bool) {
+        self.settings.show_hints = on;
+        self.dirty = true;
+    }
+
+    pub fn set_enabled(&mut self, on: bool) {
+        self.settings.enabled = on;
+        self.engine.set_enabled(on);
+        self.dirty = true;
+    }
+
+    pub fn reset_progress(&mut self) {
+        let code = self.pack().code.clone();
+        self.settings.progress.remove(&code);
+        self.learn = LearnState::default();
+        self.dirty = true;
+    }
+
+    // --- learn actions ---------------------------------------------------
+
+    pub fn start_lesson(&mut self, index: usize) {
+        self.learn.start(&self.curriculum, index);
+    }
+
+    pub fn end_lesson(&mut self) {
+        self.learn.stop();
+    }
+
+    pub fn skip_word(&mut self) {
+        let code = self.pack().code.clone();
+        if self.learn.skip(&code, &mut self.settings) {
+            self.dirty = true;
+        }
+    }
+
+    // --- practice actions -----------------------------------------------
+
+    pub fn clear_output(&mut self) {
+        self.output.clear();
+        self.practice.clear();
+    }
+
+    // --- lookup actions -------------------------------------------------
+
+    pub fn set_query(&mut self, query: &str) {
+        if self.lookup.query != query {
+            self.lookup.query = query.to_string();
+            self.lookup.selected = None;
+        }
+    }
+
+    pub fn select_entry(&mut self, entry: Entry) {
+        self.lookup.selected = Some(entry);
     }
 
     // --- output routing -------------------------------------------------
@@ -206,7 +371,7 @@ impl StenoApp {
         self.output.push(chunk);
     }
 
-    fn undo(&mut self) {
+    pub fn undo(&mut self) {
         let Some(chunk) = self.output.pop() else {
             return;
         };
@@ -219,19 +384,11 @@ impl StenoApp {
 
     // --- input ----------------------------------------------------------
 
-    /// What to tell the user about key suppression.
-    fn suppression_status(&self) -> capture::Status {
-        match &self.capture {
-            None => capture::Status::NotStarted,
-            Some(c) => c.status(),
-        }
-    }
-
     /// Tell the capture thread which keys to take, if any.
     ///
-    /// Called every frame while capturing so the policy can never be left
-    /// stale: switching pack, disabling translation or leaving system-wide mode
-    /// all release the keyboard on the very next frame.
+    /// Called on every capture poll so the policy can never be left stale:
+    /// switching pack, disabling translation or leaving system-wide mode all
+    /// release the keyboard on the very next poll.
     fn sync_suppression(&self, wanted: bool) {
         let Some(capture) = &self.capture else {
             return;
@@ -250,174 +407,129 @@ impl StenoApp {
         capture.policy.set_active(active);
     }
 
-    /// Collect this frame's engine output.
-    fn pump(
-        &mut self,
-        ctx: &egui::Context,
-        wants_keys: bool,
-        system_wide: bool,
-    ) -> Vec<StenoEvent> {
+    /// A key went down or up in anysteno's own window. `code` and `key` are
+    /// the event's physical and printed key. Returns whether anything changed
+    /// that the screen shows.
+    pub fn key(&mut self, code: &str, key: &str, down: bool, repeat: bool) -> bool {
+        // Escape leaves whatever is in progress. It is never a steno key, so it
+        // is safe to bind while chording.
+        if down && key == "Escape" && self.learn.is_drilling() {
+            self.learn = LearnState::default();
+            return true;
+        }
+        if self.system_wide() || !self.wants_keys() {
+            return false;
+        }
+
         let mut events = Vec::new();
-
-        if system_wide {
-            if self.capture.is_none() {
-                self.capture = Some(capture::spawn());
-                match Injector::new() {
-                    Ok(injector) => self.injector = Some(injector),
-                    Err(e) => self.status = e.to_string(),
-                }
-            }
-            // Grab reports a refusal asynchronously, so the backend is settled
-            // here rather than guessed at start-up.
-            if let Some(c) = self.capture.as_mut() {
-                c.poll();
-                if let Some(note) = c.note() {
-                    let message = format!("keys are not suppressed: {note}");
-                    if self.status != message {
-                        self.status = message;
-                    }
-                }
-            }
-            // Suppression follows the engine: the moment translation is off, or
-            // the user leaves this mode, every key goes back to the OS.
-            self.sync_suppression(true);
-
-            let mut batch = Vec::new();
-            if let Some(c) = &self.capture {
-                while let Ok(ev) = c.events.try_recv() {
-                    batch.push(ev);
-                }
-            }
-            for ev in batch {
-                let out = self.engine.on_key(&ev);
-                collect(out, &mut events);
-            }
-            // Keep polling even without GUI interaction.
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-            return events;
-        }
-
-        // Not capturing globally: stop consuming keys immediately, then drain
-        // anything the thread queued so the channel can't grow without bound.
-        self.sync_suppression(false);
-        if let Some(c) = &self.capture {
-            while c.events.try_recv().is_ok() {}
-        }
-
-        if !wants_keys {
-            return events;
-        }
-
-        for ev in ctx.input(|i| i.events.clone()) {
-            let egui::Event::Key {
-                key,
-                physical_key,
-                pressed,
-                repeat,
-                ..
-            } = ev
-            else {
-                continue;
-            };
-            if key == egui::Key::Space && pressed {
+        if is_space(code, key) {
+            if down {
                 for t in self.engine.flush() {
                     push_translation(t, &mut events);
                 }
-                continue;
             }
+        } else {
             if repeat {
-                continue;
+                return false;
             }
-            let physical = physical_key.unwrap_or(key);
-            let Some(name) = egui_key_name(physical) else {
-                continue;
+            let Some(name) = nsh_key_name(code, key) else {
+                return false;
             };
-            let out = self.engine.on_key(&if pressed {
+            let out = self.engine.on_key(&if down {
                 KeyEvent::down(name)
             } else {
                 KeyEvent::up(name)
             });
             collect(out, &mut events);
         }
-        events
+        self.dispatch(&events);
+        // Holding a key changes the keyboard highlight even with no event.
+        true
     }
 
-    // --- chrome ---------------------------------------------------------
+    /// The capture poll: runs every few milliseconds. Returns whether anything
+    /// changed that the screen shows.
+    pub fn tick(&mut self) -> bool {
+        if !self.system_wide() {
+            // Not capturing globally: stop consuming keys immediately, then
+            // drain anything the thread queued so the channel can't grow
+            // without bound.
+            self.sync_suppression(false);
+            if let Some(c) = &self.capture {
+                while c.events.try_recv().is_ok() {}
+            }
+            return false;
+        }
 
-    fn nav(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("nav")
-            .exact_width(150.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::none()
-                    .fill(self.theme.bg)
-                    .inner_margin(egui::Margin::same(SPACE_SM)),
-            )
-            .show(ctx, |ui| {
-                ui.add_space(SPACE_SM);
-                ui.label(
-                    egui::RichText::new("anysteno")
-                        .font(font::heading())
-                        .color(self.theme.text),
-                );
-                ui.label(
-                    egui::RichText::new(&self.engine.pack().name)
-                        .font(font::small())
-                        .color(self.theme.muted),
-                );
-                ui.add_space(SPACE_MD);
+        let mut changed = false;
+        if self.capture.is_none() {
+            self.capture = Some(capture::spawn());
+            match Injector::new() {
+                Ok(injector) => self.injector = Some(injector),
+                Err(e) => self.status = e.to_string(),
+            }
+            changed = true;
+        }
+        // Grab reports a refusal asynchronously, so the backend is settled
+        // here rather than guessed at start-up.
+        let before = self.suppression_status();
+        if let Some(c) = self.capture.as_mut() {
+            c.poll();
+            if let Some(note) = c.note() {
+                let message = format!("keys are not suppressed: {note}");
+                if self.status != message {
+                    self.status = message;
+                    changed = true;
+                }
+            }
+        }
+        changed |= self.suppression_status() != before;
+        // Suppression follows the engine: the moment translation is off, or
+        // the user leaves this mode, every key goes back to the OS.
+        self.sync_suppression(true);
 
-                for screen in Screen::ALL {
-                    let selected = self.settings.screen == screen;
-                    let response = ui.add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::SelectableLabel::new(selected, screen.label()),
-                    );
-                    if response.clicked() && !selected {
-                        self.settings.screen = screen;
-                        self.dirty = true;
+        let mut batch = Vec::new();
+        if let Some(c) = &self.capture {
+            while let Ok(ev) = c.events.try_recv() {
+                batch.push(ev);
+            }
+        }
+        if batch.is_empty() {
+            return changed;
+        }
+        let mut events = Vec::new();
+        for ev in batch {
+            let out = self.engine.on_key(&ev);
+            collect(out, &mut events);
+        }
+        self.dispatch(&events);
+        true
+    }
+
+    /// Feed the active screen.
+    fn dispatch(&mut self, events: &[StenoEvent]) {
+        if self.onboarding() || events.is_empty() {
+            return;
+        }
+        match self.settings.screen {
+            Screen::Learn => {
+                let pack_code = self.engine.pack().code.clone();
+                if learn::handle_events(&mut self.learn, events, &pack_code, &mut self.settings) {
+                    self.dirty = true;
+                }
+            }
+            Screen::Practice => {
+                for event in events {
+                    match event {
+                        StenoEvent::Text(text) => self.emit(text),
+                        StenoEvent::Undo => self.undo(),
+                        _ => {}
                     }
                 }
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(SPACE_SM);
-                    if !self.warnings.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!("{} pack issue(s)", self.warnings.len()))
-                                .font(font::small())
-                                .color(self.theme.err),
-                        );
-                    }
-                    if !self.settings.enabled {
-                        ui.label(
-                            egui::RichText::new("translation off")
-                                .font(font::small())
-                                .color(self.theme.mid),
-                        );
-                    }
-                });
-            });
-    }
-
-    fn status_bar(&mut self, ctx: &egui::Context) {
-        let text = if self.status.is_empty() {
-            "ready".to_string()
-        } else {
-            self.status.clone()
-        };
-        egui::TopBottomPanel::bottom("status")
-            .frame(
-                egui::Frame::none()
-                    .fill(self.theme.bg)
-                    .inner_margin(egui::Margin::symmetric(SPACE_MD, 6.0)),
-            )
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(text)
-                        .font(font::small())
-                        .color(self.theme.muted),
-                );
-            });
+                practice::handle_events(&mut self.practice, events);
+            }
+            Screen::Dictionary | Screen::Settings => {}
+        }
     }
 }
 
@@ -438,176 +550,5 @@ fn push_translation(t: Translation, events: &mut Vec<StenoEvent>) {
     match t {
         Translation::Text { text, .. } => events.push(StenoEvent::Text(text)),
         Translation::NoMatch { stroke } => events.push(StenoEvent::NoMatch(stroke)),
-    }
-}
-
-impl eframe::App for StenoApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.fonts_ready {
-            self.font_status = crate::fonts::install(ctx);
-            self.fonts_ready = true;
-        }
-        if self.applied_theme != Some(self.settings.theme) {
-            self.theme = Theme::new(self.settings.theme);
-            self.theme.apply(ctx);
-            self.applied_theme = Some(self.settings.theme);
-        }
-        self.window_size = ctx.input(|i| i.viewport().inner_rect.map(|r| [r.width(), r.height()]));
-
-        // A focused text field owns the keyboard; chording into a search box
-        // would make it unusable.
-        let typing_in_widget = ctx.memory(|m| m.focused().is_some());
-        let onboarding = !self.settings.onboarded;
-        let wants_keys = !typing_in_widget && (onboarding || self.settings.screen.captures_keys());
-        let system_wide = !onboarding
-            && self.settings.screen == Screen::Practice
-            && self.settings.mode == Mode::SystemWide;
-
-        let events = self.pump(ctx, wants_keys, system_wide);
-
-        // Escape leaves whatever is in progress. It is never a steno key, so it
-        // is safe to bind while chording.
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.learn.is_drilling() {
-            self.learn = LearnState::default();
-        }
-
-        // Feed the active screen.
-        if !onboarding {
-            match self.settings.screen {
-                Screen::Learn => {
-                    let pack_code = self.engine.pack().code.clone();
-                    if learn::handle_events(
-                        &mut self.learn,
-                        &events,
-                        &pack_code,
-                        &mut self.settings,
-                    ) {
-                        self.dirty = true;
-                    }
-                }
-                Screen::Practice => {
-                    for event in &events {
-                        match event {
-                            StenoEvent::Text(text) => {
-                                let text = text.clone();
-                                self.emit(&text);
-                            }
-                            StenoEvent::Undo => self.undo(),
-                            _ => {}
-                        }
-                    }
-                    practice::handle_events(&mut self.practice, &events);
-                }
-                Screen::Dictionary | Screen::Settings => {}
-            }
-        }
-
-        self.nav(ctx);
-        self.status_bar(ctx);
-
-        let held = self.engine.held_steno_ids();
-        let pack = self.engine.pack().clone();
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(self.theme.panel)
-                    .inner_margin(egui::Margin::same(SPACE_MD)),
-            )
-            .show(ctx, |ui| {
-                if onboarding {
-                    if onboarding::show(ui, &self.theme, &pack, &self.curriculum, &held) {
-                        self.settings.onboarded = true;
-                        self.settings.screen = Screen::Learn;
-                        self.dirty = true;
-                    }
-                    return;
-                }
-
-                match self.settings.screen {
-                    Screen::Learn => {
-                        if learn::show(
-                            ui,
-                            &mut self.learn,
-                            &self.theme,
-                            &pack,
-                            &self.curriculum,
-                            &held,
-                            &mut self.settings,
-                        ) {
-                            self.dirty = true;
-                        }
-                    }
-                    Screen::Practice => {
-                        let pending: Vec<String> = self.engine.pending().to_vec();
-                        let output = self.output.concat();
-                        let suppression = self.suppression_status();
-                        let action = practice::show(
-                            ui,
-                            &mut self.practice,
-                            &self.theme,
-                            &pack,
-                            &held,
-                            &pending,
-                            &output,
-                            &suppression,
-                            &mut self.settings,
-                        );
-                        if action.clear {
-                            self.output.clear();
-                            self.practice.clear();
-                        }
-                        if action.undo {
-                            self.undo();
-                        }
-                        if action.settings_changed {
-                            self.dirty = true;
-                        }
-                    }
-                    Screen::Dictionary => {
-                        lookup::show(ui, &mut self.lookup, &self.theme, &pack, &self.index);
-                    }
-                    Screen::Settings => {
-                        let env = settings_ui::Env {
-                            packs: &self.packs,
-                            active: &pack,
-                            warnings: &self.warnings,
-                            font_status: &self.font_status,
-                            paths: &self.paths,
-                        };
-                        let action =
-                            settings_ui::show(ui, &self.theme, &env, &mut self.settings);
-                        if let Some(i) = action.select_pack {
-                            self.set_pack(i);
-                        }
-                        if action.reload_packs {
-                            self.reload_packs();
-                        }
-                        if action.reset_progress {
-                            self.settings.progress.remove(&pack.code);
-                            self.learn = LearnState::default();
-                            self.dirty = true;
-                        }
-                        if action.settings_changed {
-                            self.engine.set_enabled(self.settings.enabled);
-                            self.dirty = true;
-                        }
-                    }
-                }
-            });
-
-        // While keys are held the highlight must track them without waiting for
-        // a mouse event.
-        if !held.is_empty() || !events.is_empty() {
-            ctx.request_repaint();
-        }
-        if self.dirty {
-            self.persist();
-        }
-    }
-
-    /// eframe calls this periodically and on exit — the natural place to record
-    /// the window size, rather than writing settings on every resize frame.
-    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        self.persist();
     }
 }

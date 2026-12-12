@@ -194,7 +194,7 @@ quietly.
 Three layers; the brain has no OS dependencies and is fully unit-tested.
 
 ```
-app (egui)        screens, input routing, output routing
+app (nsh)         screens, input routing, output routing
 platform          rdev grab/listen (capture)  ·  enigo (inject)  — thin OS shims
 steno-core        chord → stroke → dictionary → engine   (pure, tested)
                   + curriculum · reverse index · stats

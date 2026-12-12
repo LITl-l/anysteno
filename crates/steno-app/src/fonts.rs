@@ -1,20 +1,24 @@
 //! Font setup.
 //!
-//! egui's bundled fonts cover Latin but not kana, so Japanese used to render as
-//! tofu boxes unless the user happened to have a CJK font installed — the
-//! shipped `ja-beginner` pack was unusable out of the box on a bare system.
+//! A bare system (a minimal Linux install, WSL) has no CJK font, so Japanese
+//! renders as tofu boxes unless the user happened to install one — the shipped
+//! `ja-beginner` pack would be unusable out of the box.
 //!
 //! anysteno therefore **embeds** a kana subset of Noto Sans CJK JP (~36 KB, see
-//! `assets/LICENSE-NotoSansJP.txt`). Everything the shipped packs can produce is
-//! guaranteed to render with no system font at all.
+//! `assets/LICENSE-NotoSansJP.txt`) and registers it with the platform's text
+//! engine at start-up. Everything the shipped packs can produce is guaranteed
+//! to render with no system font at all.
 //!
-//! A system CJK font, when present, is still registered *ahead* of the subset:
-//! it carries full kanji, which a user-written Japanese pack may need and the
-//! subset deliberately omits.
+//! The subset is named *after* the desktop UI family in the app's font stack,
+//! so Latin keeps the system look and only the glyphs the UI font lacks fall
+//! through to it. Whatever the subset lacks — kanji, which a user-written
+//! Japanese pack may need and the subset deliberately omits — goes on to the
+//! platform's own font fallback, which finds a system CJK font when there is
+//! one.
 
 use std::path::{Path, PathBuf};
 
-use egui::{FontData, FontDefinitions, FontFamily};
+use nsh_core::element::Root;
 
 /// Kana + CJK punctuation subset, compiled into the binary.
 const EMBEDDED_KANA: &[u8] = include_bytes!("../assets/NotoSansJP-kana-subset.otf");
@@ -90,48 +94,30 @@ fn scan_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
     None
 }
 
-/// Install fonts. Returns a status string for the UI, empty when there is
-/// nothing the user needs to know.
-pub fn install(ctx: &egui::Context) -> String {
-    let mut fonts = FontDefinitions::default();
-    let mut stack: Vec<String> = Vec::new();
-
-    // Full-coverage system font first, if we can find and read one.
-    let system = find_system_font().and_then(|path| match std::fs::read(&path) {
-        Ok(bytes) => Some((path, bytes)),
-        Err(_) => None,
-    });
-    if let Some((_, bytes)) = &system {
-        fonts
-            .font_data
-            .insert("cjk-system".to_owned(), FontData::from_owned(bytes.clone()));
-        stack.push("cjk-system".to_owned());
-    }
-
-    // Then the embedded subset, which always exists.
-    fonts.font_data.insert(
-        "cjk-kana".to_owned(),
-        FontData::from_static(EMBEDDED_KANA),
-    );
-    stack.push("cjk-kana".to_owned());
-
-    // Appended, so egui's Latin fonts keep priority for ASCII.
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .extend(stack.iter().cloned());
-    }
-    ctx.set_fonts(fonts);
-
-    // Kana always render now, so say nothing in the common case. Only mention
-    // the gap that remains: kanji outside the shipped packs.
-    match system {
+/// What to tell the user about font coverage, empty when there is nothing
+/// they need to know.
+pub fn status() -> String {
+    // Kana always render, so say nothing in the common case. Only mention the
+    // gap that remains: kanji outside the shipped packs.
+    match find_system_font() {
         Some(_) => String::new(),
         None => "Kana are built in. Install Noto Sans CJK for kanji beyond the shipped pack."
             .to_string(),
     }
+}
+
+/// The embedded subset's family, as its name table spells it (`fc-scan`).
+const KANA_FAMILY: &str = "Noto Sans CJK JP";
+
+/// The font stack every text in the app is laid out with: the desktop UI
+/// family, then the embedded kana for what it lacks.
+pub const FONT_STACK: &str = "system-ui, \"Noto Sans CJK JP\"";
+
+/// Register the embedded subset with the platform's text engine before the
+/// first frame, so not even the first frame shows tofu.
+pub fn register(root: Root) -> Root {
+    debug_assert!(FONT_STACK.contains(KANA_FAMILY));
+    root.font(EMBEDDED_KANA)
 }
 
 #[cfg(test)]
@@ -141,10 +127,10 @@ mod tests {
     /// Every character the shipped packs can put on screen must be *drawable*
     /// with no system font.
     ///
-    /// This goes through `ab_glyph` — the rasterizer egui uses — and demands an
-    /// outline, not merely a character-map entry. An earlier version of this
-    /// test only checked the cmap and passed against a CFF2 subset that egui
-    /// could not rasterize at all: every kana rendered as blank space.
+    /// This goes through `ab_glyph` and demands an outline, not merely a
+    /// character-map entry. An earlier version of this test only checked the
+    /// cmap and passed against a CFF2 subset the then-rasterizer could not
+    /// draw at all: every kana rendered as blank space.
     #[test]
     fn embedded_font_can_draw_every_shipped_character() {
         use ab_glyph::Font;
@@ -162,7 +148,7 @@ mod tests {
 
         let missing: Vec<char> = needed
             .into_iter()
-            // egui's bundled fonts already cover Latin and common punctuation.
+            // The desktop UI font covers Latin and common punctuation.
             .filter(|c| !c.is_ascii())
             .filter(|c| {
                 let id = face.glyph_id(*c);
