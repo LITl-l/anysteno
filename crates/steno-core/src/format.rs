@@ -61,6 +61,9 @@ struct State {
     case: Case,
     glue: bool,
     last: Option<Fragment>,
+    /// Whether words are separated by spaces at all. Fixed per formatter;
+    /// kept here so `write` and the retro operators can see it.
+    spaces: bool,
 }
 
 impl Default for State {
@@ -72,6 +75,7 @@ impl Default for State {
             case: Case::None,
             glue: false,
             last: None,
+            spaces: true,
         }
     }
 }
@@ -99,6 +103,24 @@ impl Formatter {
     /// starts the text, so it gets no leading space.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Like [`new`](Formatter::new), but choosing whether words are
+    /// separated by spaces. Languages written without spaces between words,
+    /// such as Japanese, pass `false`: every fragment then joins the text
+    /// directly, and `{*?}` has no space to add.
+    pub fn with_spaces(spaces: bool) -> Self {
+        let mut formatter = Self::default();
+        formatter.state.spaces = spaces;
+        formatter
+    }
+
+    /// Treat the text as continuing something already written elsewhere, so
+    /// the first word gets a leading space like any other. Used when typing
+    /// into another application, where the cursor may follow existing text.
+    pub fn continuing(mut self) -> Self {
+        self.state.attach = false;
+        self
     }
 
     /// Render one dictionary translation on top of what is already there.
@@ -140,6 +162,14 @@ pub fn format(translations: &[&str]) -> String {
         formatter.apply(t);
     }
     formatter.text().to_string()
+}
+
+/// The text one translation shows on its own, e.g. `c` for `{&c}` and `ing`
+/// for `{^ing}`. This is what a learner reads and what a drill compares, so
+/// that meta syntax never reaches the screen as a target to copy. A
+/// translation that only changes state, such as `{-|}`, renders as `""`.
+pub fn display(translation: &str) -> String {
+    format(&[translation])
 }
 
 /// Split a translation into text and meta atoms. A bare number is glue, so
@@ -192,7 +222,7 @@ impl State {
     /// previous text; `glue` is whether this atom is glue.
     fn write(&mut self, t: &str, attached: bool, glue: bool) {
         let start = self.text.len();
-        let has_space = !(self.attach || attached);
+        let has_space = self.spaces && !(self.attach || attached);
         if has_space {
             self.text.push(' ');
         }
@@ -299,6 +329,9 @@ impl State {
     }
 
     fn retro_split(&mut self) {
+        if !self.spaces {
+            return;
+        }
         if let Some(last) = self.last.as_mut().filter(|f| !f.has_space) {
             self.text.insert(last.start, ' ');
             last.has_space = true;

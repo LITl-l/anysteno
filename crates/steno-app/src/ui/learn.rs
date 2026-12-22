@@ -118,10 +118,11 @@ pub fn handle_events(
                 state.started.get_or_insert_with(Instant::now);
                 state.stats.record_stroke();
             }
-            StenoEvent::Text(text) => {
-                let Some(outcome) = drill.submit(text) else {
+            StenoEvent::Text(translation) => {
+                let Some(outcome) = drill.submit(translation) else {
                     continue;
                 };
+                let text = &crate::app::shown(translation);
                 match outcome {
                     DrillOutcome::Correct => {
                         state.stats.record_item(text, true);

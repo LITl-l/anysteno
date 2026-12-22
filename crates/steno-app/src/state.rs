@@ -175,6 +175,7 @@ impl Paths {
         for embedded in steno_core::defaults::EMBEDDED {
             let dir = self.packs_dir.join(embedded.code);
             if dir.exists() {
+                refresh_superseded(&dir, embedded);
                 continue;
             }
             if fs::create_dir_all(&dir).is_err() {
@@ -183,6 +184,21 @@ impl Paths {
             let _ = fs::write(dir.join("pack.toml"), embedded.pack_toml);
             let _ = fs::write(dir.join("layout.toml"), embedded.layout_toml);
             let _ = fs::write(dir.join("dict.json"), embedded.dict_json);
+        }
+    }
+}
+
+/// Bring an official pack written by an earlier release up to date, file by
+/// file, but only where the file on disk is exactly what that release shipped.
+/// A file the user edited is never touched.
+fn refresh_superseded(dir: &Path, embedded: &steno_core::defaults::EmbeddedPack) {
+    for (name, current) in embedded.files() {
+        let path = dir.join(name);
+        let Ok(on_disk) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if steno_core::defaults::is_superseded(embedded.code, name, &on_disk) {
+            let _ = fs::write(&path, current);
         }
     }
 }
@@ -227,6 +243,52 @@ pub fn load_packs(packs_dir: &Path) -> (Vec<Pack>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pack folder written by an earlier release is updated where it is
+    /// untouched and left alone where the user edited it.
+    #[test]
+    fn seeding_refreshes_only_untouched_superseded_files() {
+        use steno_core::defaults::{embedded, SUPERSEDED};
+
+        let root = std::env::temp_dir().join(format!(
+            "anysteno-seed-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let paths = Paths::at(root.clone());
+        let ja = embedded("ja-beginner").unwrap();
+        let en = embedded("en-beginner").unwrap();
+        let old = |code: &str, file: &str| {
+            SUPERSEDED
+                .iter()
+                .rev()
+                .find(|&&(c, f, _)| c == code && f == file)
+                .map(|&(_, _, text)| text)
+                .unwrap()
+        };
+
+        // ja: the old pack.toml, untouched.
+        let ja_dir = paths.packs_dir.join("ja-beginner");
+        fs::create_dir_all(&ja_dir).unwrap();
+        fs::write(ja_dir.join("pack.toml"), old("ja-beginner", "pack.toml")).unwrap();
+        fs::write(ja_dir.join("layout.toml"), ja.layout_toml).unwrap();
+        fs::write(ja_dir.join("dict.json"), ja.dict_json).unwrap();
+
+        // en: the old dict.json with one word added by hand.
+        let en_dir = paths.packs_dir.join("en-beginner");
+        let edited = old("en-beginner", "dict.json").replacen('{', "{\n  \"KAPT\": \"capt\",", 1);
+        fs::create_dir_all(&en_dir).unwrap();
+        fs::write(en_dir.join("pack.toml"), en.pack_toml).unwrap();
+        fs::write(en_dir.join("layout.toml"), en.layout_toml).unwrap();
+        fs::write(en_dir.join("dict.json"), &edited).unwrap();
+
+        paths.seed_default_packs();
+
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+        assert_eq!(read(ja_dir.join("pack.toml")), ja.pack_toml);
+        assert_eq!(read(en_dir.join("dict.json")), edited);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     /// A settings file written by the previous release must still load, keeping
     /// the user's pack choice rather than silently resetting to defaults.

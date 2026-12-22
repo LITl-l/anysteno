@@ -5,7 +5,7 @@
 //!
 //! ```text
 //!   <pack>/
-//!     pack.toml     # meta: code, name, lang, undo stroke
+//!     pack.toml     # meta: code, name, lang, undo stroke, spaces
 //!     layout.toml   # steno key order + physical->steno map
 //!     dict.json     # { "STROKE": "text", ... }
 //!     user.json     # optional overlay, wins over dict.json
@@ -34,6 +34,10 @@ pub struct Pack {
     pub description: String,
     /// The stroke (e.g. `"*"`) that means "undo the last output". Empty = none.
     pub undo_stroke: String,
+    /// Whether the language separates words with spaces. `false` for
+    /// languages such as Japanese, where every translation joins the text
+    /// directly.
+    pub spaces: bool,
     pub layout: Layout,
     pub dict: Dictionary,
 }
@@ -63,10 +67,16 @@ struct MetaFile {
     description: String,
     #[serde(default = "default_undo")]
     undo_stroke: String,
+    #[serde(default = "default_spaces")]
+    spaces: bool,
 }
 
 fn default_undo() -> String {
     "*".to_string()
+}
+
+fn default_spaces() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -108,6 +118,7 @@ impl Pack {
             lang: meta.lang,
             description: meta.description,
             undo_stroke: meta.undo_stroke,
+            spaces: meta.spaces,
             layout: Layout::new(layout_file.key, layout_file.map),
             dict,
         })
@@ -161,6 +172,15 @@ mod tests {
         assert_eq!(p.layout.order().len(), 3);
         assert_eq!(p.layout.steno_for("KeyC"), Some("A"));
         assert_eq!(p.dict.lookup("SAT"), Some("sat"));
+    }
+
+    #[test]
+    fn words_are_spaced_unless_the_pack_says_otherwise() {
+        let p = Pack::from_strs(PACK, LAYOUT, "{}", None).unwrap();
+        assert!(p.spaces);
+        let unspaced = format!("{PACK}\nspaces = false");
+        let p = Pack::from_strs(&unspaced, LAYOUT, "{}", None).unwrap();
+        assert!(!p.spaces);
     }
 
     #[test]

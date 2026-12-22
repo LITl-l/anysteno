@@ -1,4 +1,4 @@
-use steno_core::{format, Formatter, Output};
+use steno_core::{display, format, Formatter, Output};
 
 fn out(backspaces: usize, text: &str) -> Output {
     Output {
@@ -344,4 +344,46 @@ fn replay_invariant_holds_across_apply_and_undo() {
         replay(&mut buffer, &o);
         assert_eq!(buffer, f.text());
     }
+}
+
+#[test]
+fn without_spaces_every_fragment_joins_the_text() {
+    let mut f = Formatter::with_spaces(false);
+    for t in ["か", "な", "{.}", "に"] {
+        f.apply(t);
+    }
+    assert_eq!(f.text(), "かな.に");
+}
+
+#[test]
+fn without_spaces_retro_split_has_nothing_to_add() {
+    let mut f = Formatter::with_spaces(false);
+    f.apply("か");
+    f.apply("な");
+    assert_eq!(f.apply("{*?}"), out(0, ""));
+    assert_eq!(f.text(), "かな");
+}
+
+#[test]
+fn a_continuing_formatter_spaces_its_first_word() {
+    let mut f = Formatter::new().continuing();
+    assert_eq!(f.apply("cat"), out(0, " cat"));
+    assert_eq!(f.apply("{^s}"), out(0, "s"));
+    assert_eq!(f.apply("{&a}"), out(0, " a"));
+    assert_eq!(f.apply("{&b}"), out(0, "b"));
+}
+
+#[test]
+fn a_continuing_formatter_without_spaces_adds_none() {
+    let mut f = Formatter::with_spaces(false).continuing();
+    assert_eq!(f.apply("か"), out(0, "か"));
+}
+
+#[test]
+fn display_renders_one_translation_alone() {
+    assert_eq!(display("cat"), "cat");
+    assert_eq!(display("{&c}"), "c");
+    assert_eq!(display("{^ing}"), "ing");
+    assert_eq!(display("{.}"), ".");
+    assert_eq!(display("{-|}"), "");
 }

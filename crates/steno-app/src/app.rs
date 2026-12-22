@@ -13,7 +13,9 @@
 //! change (`ui::Store`); key events and a capture poll timer are the only
 //! things that drive it besides button presses.
 
-use steno_core::{Curriculum, Engine, Entry, KeyEvent, Pack, ReverseIndex, Translation};
+use steno_core::{
+    Curriculum, Engine, Entry, Formatter, KeyEvent, Output, Pack, ReverseIndex, Translation,
+};
 
 use crate::platform::capture;
 use crate::platform::inject::Injector;
@@ -30,12 +32,26 @@ use crate::ui::{learn, practice};
 pub enum StenoEvent {
     /// A chord was completed and rendered to this stroke.
     Stroke(String),
-    /// A stroke (or run of strokes) translated to this text.
+    /// A stroke (or run of strokes) translated to this dictionary string,
+    /// before Plover formatting (e.g. `{&c}`). Screens render it with
+    /// `steno_core::display` or a `Formatter`.
     Text(String),
     /// A stroke with no dictionary entry.
     NoMatch(String),
     /// The pack's undo chord.
     Undo,
+}
+
+/// How a translation reads on screen: its Plover formatting applied (`c` for
+/// `{&c}`), or the raw string for one that renders nothing on its own, such as
+/// `{-|}`, so the user still sees what the chord did.
+pub fn shown(translation: &str) -> String {
+    let text = steno_core::display(translation);
+    if text.is_empty() {
+        translation.to_string()
+    } else {
+        text
+    }
 }
 
 /// Everything read from disk before the window opens, so the saved window size
@@ -75,9 +91,9 @@ pub struct Model {
     capture: Option<capture::Capture>,
     injector: Option<Injector>,
 
-    /// Text written on the Practice screen, kept in chunks so undo removes
-    /// exactly what was written.
-    output: Vec<String>,
+    /// Renders what is written on the Practice screen with the pack's Plover
+    /// formatting, and remembers each step so undo removes exactly that.
+    formatter: Formatter,
 
     pub learn: LearnState,
     pub practice: PracticeState,
@@ -112,6 +128,7 @@ impl Model {
             .expect("at least one pack is always present");
         let curriculum = Curriculum::derive(&active);
         let index = ReverseIndex::build(&active.dict);
+        let formatter = new_formatter(&active, settings.mode);
         let mut engine = Engine::new(active);
         engine.set_enabled(settings.enabled);
         let saved_window = settings.window;
@@ -126,7 +143,7 @@ impl Model {
             index,
             capture: None,
             injector: None,
-            output: Vec::new(),
+            formatter,
             learn: LearnState::default(),
             practice: PracticeState::default(),
             lookup: LookupState::default(),
@@ -161,7 +178,7 @@ impl Model {
 
     /// Everything written on the Practice screen.
     pub fn output(&self) -> String {
-        self.output.concat()
+        self.formatter.text().to_string()
     }
 
     pub fn onboarding(&self) -> bool {
@@ -234,7 +251,7 @@ impl Model {
         // A drill from the previous language would be nonsense here.
         self.learn = LearnState::default();
         self.practice.clear();
-        self.output.clear();
+        self.formatter = new_formatter(self.engine.pack(), self.settings.mode);
         self.dirty = true;
     }
 
@@ -272,6 +289,12 @@ impl Model {
     pub fn set_mode(&mut self, mode: Mode) {
         if self.settings.mode != mode {
             self.settings.mode = mode;
+            // Where the first word goes decides whether it leads with a space,
+            // so an empty page starts over for the new destination. Text
+            // already written stays and simply continues.
+            if self.formatter.text().is_empty() {
+                self.formatter = new_formatter(self.engine.pack(), mode);
+            }
             self.dirty = true;
         }
     }
@@ -321,7 +344,7 @@ impl Model {
     // --- practice actions -----------------------------------------------
 
     pub fn clear_output(&mut self) {
-        self.output.clear();
+        self.formatter = new_formatter(self.engine.pack(), self.settings.mode);
         self.practice.clear();
     }
 
@@ -340,46 +363,34 @@ impl Model {
 
     // --- output routing -------------------------------------------------
 
-    /// Spacing rule: no space before single characters (fingerspelling and kana
-    /// never take one). Otherwise a leading space, except for the very first
-    /// word written into anysteno's own buffer.
-    ///
-    /// System-wide output always leads with a space, following the same
-    /// space-before convention as other steno software. The cursor could be
-    /// anywhere in someone else's document, so "is this the first word?" is a
-    /// question this app cannot answer — and the old code answered it with
-    /// anysteno's own buffer, which runs the first injected word into whatever
-    /// text was already there.
-    fn spaced(&self, text: &str) -> String {
-        let single = text.chars().count() <= 1;
-        let at_start = self.settings.mode == Mode::InApp && self.output.is_empty();
-        if single || at_start {
-            text.to_string()
-        } else {
-            format!(" {text}")
-        }
-    }
-
-    fn emit(&mut self, text: &str) {
-        let chunk = self.spaced(text);
-        if self.settings.mode == Mode::SystemWide {
-            if let Some(injector) = self.injector.as_mut() {
-                if let Err(e) = injector.text(&chunk) {
-                    self.status = e.to_string();
-                }
-            }
-        }
-        self.output.push(chunk);
+    /// Render one translation onto the Practice page and, in system-wide
+    /// mode, make the focused application match.
+    fn emit(&mut self, translation: &str) {
+        let delta = self.formatter.apply(translation);
+        self.type_delta(&delta);
     }
 
     pub fn undo(&mut self) {
-        let Some(chunk) = self.output.pop() else {
+        let delta = self.formatter.undo();
+        self.type_delta(&delta);
+    }
+
+    /// Send a formatter edit to the focused application: backspaces first,
+    /// then text. A retro operator such as `{*-|}` can rewrite a word that
+    /// is already there, which arrives here as backspaces plus the new word.
+    fn type_delta(&mut self, delta: &Output) {
+        if self.settings.mode != Mode::SystemWide {
+            return;
+        }
+        let Some(injector) = self.injector.as_mut() else {
             return;
         };
-        if self.settings.mode == Mode::SystemWide {
-            if let Some(injector) = self.injector.as_mut() {
-                let _ = injector.backspace(chunk.chars().count());
-            }
+        let mut result = injector.backspace(delta.backspaces);
+        if result.is_ok() && !delta.text.is_empty() {
+            result = injector.text(&delta.text);
+        }
+        if let Err(e) = result {
+            self.status = e.to_string();
         }
     }
 
@@ -551,5 +562,21 @@ fn push_translation(t: Translation, events: &mut Vec<StenoEvent>) {
     match t {
         Translation::Text { text, .. } => events.push(StenoEvent::Text(text)),
         Translation::NoMatch { stroke } => events.push(StenoEvent::NoMatch(stroke)),
+    }
+}
+
+/// A formatter for the Practice page.
+///
+/// Spacing follows the pack (`spaces = false` for Japanese). In system-wide
+/// mode the first word also leads with a space, following the usual steno
+/// space-before convention: the cursor could be anywhere in someone else's
+/// document, so "is this the first word?" is a question this app cannot answer,
+/// and answering it from anysteno's own page runs the first injected word into
+/// whatever text was already there.
+fn new_formatter(pack: &Pack, mode: Mode) -> Formatter {
+    let formatter = Formatter::with_spaces(pack.spaces);
+    match mode {
+        Mode::SystemWide => formatter.continuing(),
+        Mode::InApp => formatter,
     }
 }

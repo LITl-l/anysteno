@@ -4,10 +4,14 @@
 //! opposite question — "how do I chord *cat*?" — for lesson hints and for the
 //! dictionary browser. A dictionary may spell the same text several ways, so
 //! the index also has to pick a *best* one.
+//!
+//! Entries are keyed by the text a translation *shows* ([`display`]), not by
+//! its raw dictionary string, so `{&c}` is found, taught and drilled as `c`.
 
 use std::collections::HashMap;
 
 use crate::dictionary::Dictionary;
+use crate::format::display;
 
 /// One dictionary entry, keeping the strokes split rather than joined so the
 /// UI can render each stroke on its own.
@@ -15,8 +19,12 @@ use crate::dictionary::Dictionary;
 pub struct Entry {
     /// The strokes to chord, in order (`["KAT", "-S"]`).
     pub strokes: Vec<String>,
-    /// The text they produce.
+    /// The text they produce on their own, with Plover formatting applied
+    /// (`c` for `{&c}`). Empty for a translation that only changes state,
+    /// such as `{-|}`.
     pub text: String,
+    /// The raw dictionary string (`{&c}`).
+    pub translation: String,
 }
 
 impl Entry {
@@ -67,9 +75,10 @@ impl ReverseIndex {
     pub fn build(dict: &Dictionary) -> Self {
         let mut all: Vec<Entry> = dict
             .entries()
-            .map(|(key, text)| Entry {
+            .map(|(key, translation)| Entry {
                 strokes: key.split('/').map(str::to_string).collect(),
-                text: text.to_string(),
+                text: display(translation),
+                translation: translation.to_string(),
             })
             .collect();
         all.sort_by(|a, b| a.text.cmp(&b.text).then_with(|| a.key().cmp(&b.key())));
@@ -181,6 +190,15 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn formatting_is_applied_to_the_text_but_kept_in_the_translation() {
+        let idx = ReverseIndex::build(&dict(&[("KR", "{&c}"), ("-G", "{^ing}")]));
+        let c = idx.entry_for("c").expect("found by its rendered text");
+        assert_eq!(c.translation, "{&c}");
+        assert_eq!(idx.strokes_for("ing"), Some(&["-G".to_string()][..]));
+        assert_eq!(idx.entry_for("{&c}"), None);
     }
 
     #[test]

@@ -329,7 +329,9 @@ impl Drill {
     /// the drill is already finished and there is nothing to answer.
     pub fn submit(&mut self, text: &str) -> Option<DrillOutcome> {
         let target = self.current()?.text.clone();
-        if text.trim() == target {
+        // Targets are rendered text (see `ReverseIndex`), so the translation is
+        // rendered the same way before comparing: `{&c}` answers `c`.
+        if crate::format::display(text).trim() == target {
             self.at += 1;
             self.attempts = 0;
             Some(DrillOutcome::Correct)
@@ -626,6 +628,12 @@ mod tests {
     fn surrounding_whitespace_is_ignored() {
         let mut d = Drill::new(&lesson(&["cat"]));
         assert_eq!(d.submit(" cat"), Some(DrillOutcome::Correct));
+    }
+
+    #[test]
+    fn a_formatted_translation_answers_its_rendered_target() {
+        let mut d = Drill::new(&lesson(&["c"]));
+        assert_eq!(d.submit("{&c}"), Some(DrillOutcome::Correct));
     }
 
     #[test]
