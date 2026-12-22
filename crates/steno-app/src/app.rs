@@ -212,8 +212,9 @@ impl Model {
         self.window_size = Some(size);
     }
 
-    /// Periodic save of the window size, the counterpart of eframe's periodic
-    /// `save`: only writes when the size actually moved.
+    /// Periodic save of the window size, run on a timer because the size is
+    /// saved every few seconds rather than on exit: only writes when the size
+    /// actually moved.
     pub fn save_window_if_changed(&mut self) {
         if self.window_size.is_some() && self.window_size != self.saved_window {
             self.persist();

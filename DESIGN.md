@@ -22,7 +22,7 @@ is identical on every OS.
 ├──────────────────────────────────────────────────────────┤
 │ steno-core         pure engine, NO I/O, NO OS deps        │  fully tested
 │   pack → layout → chord → stroke → dictionary → engine     │
-│   + reverse index · curriculum/drill · session stats       │
+│   + format · reverse index · curriculum/drill · stats      │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -55,6 +55,16 @@ screen. `steno-core` depends on nothing but `serde`.
 - **`engine`** — the single façade the app uses. Owns the pack, accumulator and
   translator; converts raw `KeyEvent`s into `EngineOutput` (stroke + translations
   + undo flag). Handles enable/disable and the pack's undo stroke.
+- **`format`** — `Formatter`, which interprets Plover's translation language:
+  attach (`{^}`, `{^ing}`), glue (`{&a}`, bare numbers), case (`{-|}`, `{>}`,
+  `{<}` and their retro forms), punctuation (`{.}`, `{,}` …) and retro spacing
+  (`{*!}`, `{*?}`), with full-state undo. Each step returns the rendered text
+  and the minimal edit to reach it (backspaces, then text to type), so a caller
+  driving a keyboard never retypes what is already there. `{*!}` / `{*?}` act on
+  the rendered text rather than on earlier translations as Plover's do. Key
+  presses (`{#…}`) and orthography rules are out of scope. **The app does not
+  use it yet:** Practice and injection still write each translation as a plain
+  string, with the spacing rule in `app.rs`.
 - **`reverse`** — `ReverseIndex`, the dictionary read backwards: text → the
   strokes that write it. A dictionary may spell the same text several ways, so
   it also picks a *best* one (fewest strokes, then fewest characters, then
@@ -165,14 +175,18 @@ marked wrong.
 
 ## Testing
 
-`steno-core` has 89 unit tests covering hyphenation, stroke parsing and its
+`steno-core` has 91 unit tests covering hyphenation, stroke parsing and its
 round-trip against rendering, chord accumulation (including
 staggered/duplicate/reset), greedy multi-stroke translation, pack
 parsing/errors/overlays, reverse-index ranking and tie-breaking, curriculum
-generation against both shipped packs, drill state, and statistics. The
-`steno-app` layer adds 13: settings migration and progress tracking (4), the
-embedded font's coverage of the shipped packs (2), and the suppression policy
-(7). They need no display and run in milliseconds.
+generation against both shipped packs, drill state, and statistics, plus 30
+integration tests for the formatter (`tests/format.rs`), including undo replayed
+over multi-byte text. The `steno-app` layer adds 28: one headless test per
+screen and for the keyboard view, chords and text fields (9, through
+`nsh_testing::Headless`), settings migration and progress tracking (4), the
+embedded font's coverage of the shipped packs (2), the keyboard drawing (2),
+theme colour blending (1), physical key mapping (3), and the suppression policy
+(7). They need no display and run in about a second.
 
 Two invariants are asserted against the shipped packs specifically:
 
@@ -190,7 +204,16 @@ that a poisoned lock fails open — because that logic decides whether a
 keystroke reaches the rest of the system, and it is the part of the capture
 path that is ours rather than rdev's.
 
-The GUI layer is thin and validated by launching the app and driving it.
+The headless UI tests cannot hold several keys at once, so chords there are
+checked against the steno-core model; real chording is validated by launching
+the app and driving it.
+
+Separately from the unit tests, `specs/` holds Quint specs for the chord
+accumulator and the translator, written from this document rather than from the
+code, and checked against the real implementation with
+[trs](https://github.com/LITl-l/trs) (see `specs/README.md`). Their first run
+found that the translator was not doing the greedy longest match described
+above; that was fixed in the code.
 
 ### What is not covered by tests
 
@@ -205,8 +228,8 @@ when grab refuses, and the wording shown for each failure.
 A Nix `shell.nix`/`flake.nix` provides the Rust toolchain and the Linux system
 libraries (GTK >= 4.14 for nsh, XTest for rdev/enigo, and `libevdev` for the
 suppressing capture backend). Release profile is
-tuned for size (`opt-level="z"`, LTO, `strip`, `panic="abort"`): ~5.2 MB single
-binary.
+tuned for size (`opt-level="z"`, LTO, `strip`, `panic="abort"`): a ~7.6 MB
+single binary on Linux with the native (nsh) UI.
 
 Key suppression, Wayland injection and built-in kana together cost about 140 KB
 — evdev and the Wayland virtual-keyboard protocol are both small, and the font

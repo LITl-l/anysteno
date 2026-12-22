@@ -52,7 +52,7 @@ Four screens, in the sidebar:
 | **Learn** | The generated lesson plan, and the drill that runs it. Shows the target word, the chord that writes it, and your score. |
 | **Practice** | A free page to write on, with a live feed of stroke → result. This is the only screen that can type into other applications. |
 | **Dictionary** | Search by word or by stroke; the result's chord is drawn on the keyboard. |
-| **Settings** | Language, hints, theme, and anything that failed to load. |
+| **Settings** | Language, hints, theme, turning translation on and off, resetting lesson progress, and anything that failed to load. |
 
 The drill is deliberately forgiving: a wrong answer never advances and never
 ends the run, it just reveals the chord on the keyboard. Recalling a chord is
@@ -108,12 +108,19 @@ cargo run -p steno-app --release
 ```
 
 On other systems: install Rust, then `cargo run -p steno-app --release`. The
-release binary is a single file at `target/release/anysteno`.
+release binary is a single file at `target/release/anysteno`. CI builds and
+tests it on Linux, Windows and macOS.
 
-On Linux the key-suppressing capture backend needs the `libevdev` headers at
-build time (`libevdev-dev` / `libevdev-devel`; the Nix shell supplies it). To
-build without it, use `cargo build --no-default-features` — capture then
-observes keys rather than consuming them.
+What each system needs besides Rust:
+
+| OS | Build requirements |
+|----|--------------------|
+| Linux | GTK **4.14 or newer** with its development headers (the native UI is drawn with GTK 4), the X11 XTest and libxdo libraries (capture and injection), and the `libevdev` headers (`libevdev-dev` / `libevdev-devel`) for the key-suppressing capture backend. The Nix shell supplies all of them, which is the easy route on distributions that ship an older GTK. |
+| Windows | LLVM, so that bindgen can find `libclang` (set `LIBCLANG_PATH` to LLVM's `bin` folder if it isn't found). |
+| macOS | The Xcode command line tools. |
+
+To build on Linux without `libevdev`, use `cargo build --no-default-features`
+— capture then observes keys rather than consuming them.
 
 ### Typing into other applications
 
@@ -139,14 +146,16 @@ you unable to switch away.
 Packs live in your config dir (created on first run):
 
 - Linux: `~/.config/anysteno/packs/`
-- macOS: `~/Library/Application Support/anysteno/packs/`
-- Windows: `%APPDATA%\anysteno\anysteno\packs\`
+- macOS: `~/Library/Application Support/dev.anysteno.anysteno/packs/`
+- Windows: `%APPDATA%\anysteno\anysteno\config\packs\`
+
+Settings show the exact folder on your machine.
 
 Each pack is a folder:
 
 ```
 my-lang/
-  pack.toml     # code, name, lang, undo_stroke
+  pack.toml     # code, name, lang, description, undo_stroke
   layout.toml   # steno key order + physical->steno key map
   dict.json     # { "STROKE": "text", ... }
   user.json     # optional overrides (wins over dict.json)
@@ -162,6 +171,12 @@ silently ignored. To just add words, create `user.json` in an existing pack:
 
 Your new words are picked up by the lesson generator, the dictionary search and
 the keyboard view automatically — there is nothing else to update.
+
+A translation is typed exactly as written. Plover's formatting operators
+(`{^ing}` to attach a suffix, `{.}` for a full stop and a capital, `{&a}` to
+glue letters, and so on) are implemented and tested in `steno-core`, but the
+app does not apply them yet, so an entry such as `{^ing}` currently comes out
+with its braces.
 
 ## Where the edges are
 
@@ -197,7 +212,7 @@ Three layers; the brain has no OS dependencies and is fully unit-tested.
 app (nsh)         screens, input routing, output routing
 platform          rdev grab/listen (capture)  ·  enigo (inject)  — thin OS shims
 steno-core        chord → stroke → dictionary → engine   (pure, tested)
-                  + curriculum · reverse index · stats
+                  + Plover formatting · curriculum · reverse index · stats
 ```
 
 Lessons, reverse lookup and scoring all live in the pure core, so they are
@@ -207,13 +222,16 @@ for the full design.
 ## Development
 
 ```sh
-nix-shell --run 'cargo test'      # 102 unit tests
+nix-shell --run 'cargo test'      # 149 tests: 121 in steno-core, 28 in steno-app
 nix-shell --run 'cargo clippy --all-targets'
 
 # The build without the key-suppressing backend is supported too, so it is
 # worth linting as well.
 nix-shell --run 'cargo clippy -p steno-app --no-default-features --all-targets'
 ```
+
+The behaviour of the chord accumulator and the translator is also specified in
+Quint and checked against the code with trs; see [`specs/README.md`](specs/README.md).
 
 ## License
 
