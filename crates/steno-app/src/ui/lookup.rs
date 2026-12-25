@@ -120,7 +120,7 @@ fn chord_card(store: Store, t: &Theme, entry: Entry) -> View {
     // must never be pressed.
     let first = entry.strokes.first().filter(|_| entry.chordable).cloned();
     view()
-        .child(c.child(keyboard::live(store, 2.0 * SPACE_MD + 2.0, move |m| {
+        .child(c.child(keyboard::live_at_start(store, 2.0 * SPACE_MD + 2.0, move |m| {
             let ids = first
                 .as_ref()
                 .and_then(|s| steno_core::parse_stroke(m.pack().layout.order(), s))

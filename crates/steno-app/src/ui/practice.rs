@@ -21,6 +21,15 @@ use crate::state::Mode;
 /// How many recent strokes the feed keeps.
 const FEED_LEN: usize = 12;
 
+/// Height of the text area while there is little text in it.
+const PAGE_REST: f32 = 66.0;
+/// The least the page's card shrinks to: one line of text and its padding.
+const PAGE_MIN: f32 = 54.0;
+/// The page gives up its height long before the feed does. The feed gives way
+/// only when a long suppression note at the smallest window size leaves no
+/// other room, and then loses its oldest strokes, which are at the bottom.
+const SHRINKS_FIRST: f32 = 1000.0;
+
 /// One line of the live feed: what was chorded and what it produced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeedLine {
@@ -85,72 +94,97 @@ pub fn handle_events(state: &mut PracticeState, events: &[StenoEvent]) {
     }
 }
 
-/// Everything the screen shows apart from the live keyboard.
-#[derive(Debug, Clone, PartialEq)]
-struct Page {
-    theme: Theme,
-    mode: Mode,
-    suppression: Status,
-    output: String,
-    feed: Vec<FeedLine>,
-    stats: SessionStats,
-    pending: Vec<String>,
-}
-
 /// The Practice screen.
+///
+/// The text takes the height that is left and scrolls inside it, so that the
+/// keyboard and the feed below never leave the window.
 pub fn page_view(store: Store) -> impl IntoElement {
-    let page = store.select(|m| Page {
-        theme: m.theme(),
-        mode: m.settings.mode,
-        suppression: m.suppression_status(),
-        output: m.output(),
-        feed: m.practice.feed.clone(),
-        stats: m.practice.stats.clone(),
-        pending: m.pending(),
+    // Read once: the theme changes in Settings only, which unmounts this.
+    let t = store.peek(|m| m.theme());
+    let top = store.select(|m| (m.settings.mode, m.suppression_status()));
+    let output = store.select(|m| m.output());
+    let written = store.select(|m| {
+        (
+            m.practice.feed.clone(),
+            m.practice.stats.clone(),
+            m.pending(),
+        )
     });
-    view().flex_1().child(dynamic(move || {
-        let p = page.get();
-        let t = p.theme;
-        let mut v = view()
-            .flex_1()
-            .gap(px(SPACE_SM))
-            .child(
-                row()
-                    .justify_between()
-                    .child(heading(&t, "Practice"))
-                    .child(
-                        row()
-                            .child(button(&t, "Undo", move || store.write(|m| m.undo())))
-                            .child(button(&t, "Clear", move || store.write(|m| m.clear_output()))),
-                    ),
-            )
-            .child(destination(store, &t, p.mode));
-        if p.mode == Mode::SystemWide {
-            v = v.child(suppression_note(&t, &p.suppression));
-        }
 
-        let output = if p.output.is_empty() {
-            muted(&t, "Chord something — what you write appears here.")
-        } else {
-            mono(&p.output, font::MONO_LG, t.text).test_id("output")
-        };
+    // nsh keeps lists at their end by itself, but not scroll views. Following
+    // the text covers writing, also after scrolling back to read; following
+    // the viewport covers resizing and the lines that come and go around it.
+    let page = element_ref();
+    effect(move || {
+        output.get();
+        page.scroll_to_end(false);
+    });
 
-        v.child(space(SPACE_SM))
-            .child(card(&t).min_h(px(96.0)).child(output))
-            .child(space(SPACE_SM))
-            .child(keyboard::live(store, 0.0, |m| (m.held(), Vec::new())))
-            .child(keyboard::legend(&t))
-            // The feed sits directly under the keyboard: "what I just pressed"
-            // and "what it produced" belong next to each other.
-            .child(space(SPACE_SM))
-            .child(
-                row()
-                    .items_start()
-                    .gap(px(SPACE_LG))
-                    .child(feed(&t, &p.feed))
-                    .child(totals(&t, &p.stats, &p.pending)),
-            )
-    }))
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap(px(SPACE_SM))
+        .child(dynamic(move || {
+            let (mode, suppression) = top.get();
+            let mut v = view()
+                .flex_shrink_0()
+                .gap(px(SPACE_SM))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(heading(&t, "Practice"))
+                        .child(
+                            row()
+                                .child(button(&t, "Undo", move || store.write(|m| m.undo())))
+                                .child(button(&t, "Clear", move || {
+                                    store.write(|m| m.clear_output())
+                                })),
+                        ),
+                )
+                .child(destination(store, &t, mode));
+            if mode == Mode::SystemWide {
+                v = v.child(suppression_note(&t, &suppression));
+            }
+            v
+        }))
+        .child(space(SPACE_SM))
+        .child(
+            card(&t)
+                .min_h(px(PAGE_MIN))
+                .flex_shrink(SHRINKS_FIRST)
+                .child(
+                    scroll()
+                        .test_id("page")
+                        .element_ref(&page)
+                        .flex_shrink(1.0)
+                        .on_layout(move |_: &Bounds<Points>| page.scroll_to_end(false))
+                        .child(view().min_h(px(PAGE_REST)).child(dynamic(move || {
+                            let output = output.get();
+                            if output.is_empty() {
+                                muted(&t, "Chord something — what you write appears here.")
+                            } else {
+                                mono(&output, font::MONO_LG, t.text).test_id("output")
+                            }
+                        }))),
+                ),
+        )
+        .child(space(SPACE_SM))
+        .child(keyboard::live_at_start(store, 0.0, |m| (m.held(), Vec::new())))
+        .child(keyboard::legend(&t).flex_shrink_0())
+        // The feed sits directly under the keyboard: "what I just pressed"
+        // and "what it produced" belong next to each other.
+        .child(space(SPACE_SM))
+        .child(dynamic(move || {
+            let (lines, stats, pending) = written.get();
+            row()
+                .items_start()
+                .gap(px(SPACE_LG))
+                .flex_shrink(1.0)
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(feed(&t, &lines))
+                .child(totals(&t, &stats, &pending))
+        }))
 }
 
 /// Output destination. This is a consequential switch, so it says where the
@@ -186,6 +220,7 @@ fn suppression_note(t: &Theme, status: &Status) -> Text {
 
 fn feed(t: &Theme, lines: &[FeedLine]) -> View {
     let mut col = view()
+        .test_id("feed")
         .min_w(px(200.0))
         .gap(px(2.0))
         .child(muted(t, "recent strokes"))

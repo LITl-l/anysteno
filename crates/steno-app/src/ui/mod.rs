@@ -175,14 +175,18 @@ fn shell(store: Store) -> impl IntoElement {
     // that the next page no longer has (Start, Next lesson). One frame later,
     // once the new page is mounted; never away from a text field.
     let page = store.select(|m| (m.onboarding(), m.settings.screen, m.learn.is_drilling()));
-    effect(move || {
-        page.get();
+    let take_focus = move || {
         spawn(async move {
             next_frame().await;
             if !store.peek(|m| m.typing) {
                 body.focus();
             }
         });
+    };
+    effect(move || {
+        page.get();
+        wants_keys.get();
+        take_focus();
     });
 
     view()
@@ -194,6 +198,14 @@ fn shell(store: Store) -> impl IntoElement {
         .text_color(move || rgb(theme.get().text))
         .focusable(true)
         .element_ref(&body)
+        // A press anywhere takes the focus away, also where the page stays the
+        // same (Skip word, Clear). GTK still sends the window's keys here then,
+        // but nsh does not promise that of every platform.
+        .on_blur(move |_: &()| {
+            if wants_keys.get() {
+                take_focus();
+            }
+        })
         // While chording, every key belongs to the engine: Space must settle
         // strokes rather than press a focused button. Text inputs keep their
         // own keys either way.
@@ -262,6 +274,7 @@ fn nav(store: Store) -> impl IntoElement {
         screen: Screen,
         issues: usize,
         enabled: bool,
+        walkthrough: bool,
     }
     let nav = store.select(|m| Nav {
         theme: m.theme(),
@@ -269,12 +282,17 @@ fn nav(store: Store) -> impl IntoElement {
         screen: m.settings.screen,
         issues: m.problems().len(),
         enabled: m.settings.enabled,
+        walkthrough: m.onboarding(),
     });
     dynamic(move || {
         let n = nav.get();
         let t = n.theme;
         let mut items = view().gap(px(2.0));
-        for screen in Screen::ALL {
+        // Not offered during the walkthrough: leaving would have to dismiss it
+        // for good, and a stray click must not cost the only explanation of
+        // chording. Its own button is the way on.
+        let screens: &[Screen] = if n.walkthrough { &[] } else { &Screen::ALL };
+        for &screen in screens {
             let selected = n.screen == screen;
             items = items.child(
                 selectable(&t, selected, screen.label(), move || {

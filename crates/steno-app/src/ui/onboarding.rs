@@ -7,14 +7,36 @@ use nsh_core::prelude::*;
 use steno_core::{Curriculum, LessonItem, Pack};
 
 use super::theme::{font, Theme, SPACE_MD, SPACE_SM};
-use super::{body, button, card, heading, keyboard, label, muted, row, space, Store};
+use super::{body, button, card, heading, keyboard, label, muted, row, small, space, Store};
+use crate::app::StenoEvent;
+
+/// What the last chord wrote, or the stroke that matched nothing.
+#[derive(Default)]
+pub struct WalkthroughState {
+    answer: Option<Result<String, String>>,
+}
+
+pub fn handle_events(state: &mut WalkthroughState, events: &[StenoEvent]) {
+    for event in events {
+        match event {
+            StenoEvent::Stroke(_) => {}
+            StenoEvent::Text(translation) => {
+                state.answer = Some(Ok(crate::app::shown(translation)));
+            }
+            StenoEvent::NoMatch(stroke) => state.answer = Some(Err(stroke.clone())),
+            StenoEvent::Undo => state.answer = None,
+        }
+    }
+}
 
 /// Pick something to demonstrate with.
 ///
 /// It must be a *chord*, and preferably a real word. The earliest lesson items
 /// are single keys, so demonstrating "hold these keys at once" with the first
 /// one available would teach nothing; and a fingerspelled letter, while
-/// technically a chord, doesn't show why anyone would bother. Each preference
+/// technically a chord, doesn't show why anyone would bother. A letter that
+/// sits on two keys (`S`) would outline both, and "hold the outlined keys"
+/// would then ask for one finger too many. Each preference
 /// falls back to the next, so an unusual pack still gets something to show.
 fn example(pack: &Pack, curriculum: &Curriculum) -> Option<LessonItem> {
     let order = pack.layout.order();
@@ -28,9 +50,18 @@ fn example(pack: &Pack, curriculum: &Curriculum) -> Option<LessonItem> {
                 .is_some_and(|ids| ids.len() >= 2)
     };
     let is_word = |item: &LessonItem| item.text.chars().count() > 1;
+    let is_exact = |item: &LessonItem| {
+        item.strokes
+            .iter()
+            .filter_map(|s| steno_core::parse_stroke(order, s))
+            .flatten()
+            .all(|id| pack.layout.physical_keys_for(&id).len() == 1)
+    };
 
     items()
-        .find(|item| is_chord(item) && is_word(item))
+        .find(|item| is_chord(item) && is_word(item) && is_exact(item))
+        .or_else(|| items().find(|item| is_chord(item) && is_exact(item)))
+        .or_else(|| items().find(|item| is_chord(item) && is_word(item)))
         .or_else(|| items().find(|item| is_chord(item)))
         .or_else(|| items().next())
         .cloned()
@@ -42,6 +73,22 @@ struct Onboarding {
     theme: Theme,
     demo: Option<LessonItem>,
     undo_stroke: String,
+}
+
+/// The word a chord wrote. The line is there from the start, so that nothing
+/// moves under the learner's eyes when the word appears.
+fn answer(store: Store, t: &Theme) -> View {
+    let t = *t;
+    let answer = store.select(|m| m.walkthrough.answer.clone());
+    row().min_h(px(26.0)).child(dynamic(move || match answer.get() {
+        None => muted(&t, "Your word appears here."),
+        Some(Ok(text)) => label(&text, font::HEADING, t.accent),
+        Some(Err(stroke)) => small(
+            &t,
+            &format!("“{stroke}” writes nothing — hold all the outlined keys, then release."),
+            t.err,
+        ),
+    }))
 }
 
 /// The walkthrough. Its button dismisses it for good.
@@ -86,7 +133,7 @@ pub fn page_view(store: Store) -> impl IntoElement {
                             .child(label(&item.text, font::HEADING, t.accent))
                             .child(muted(&t, "— hold the outlined keys, then release")),
                     )
-                    .child(keyboard::live(store, 2.0 * SPACE_MD + 2.0, move |m| {
+                    .child(keyboard::live_at_start(store, 2.0 * SPACE_MD + 2.0, move |m| {
                         let ids = ids_item
                             .strokes
                             .first()
@@ -94,7 +141,8 @@ pub fn page_view(store: Store) -> impl IntoElement {
                             .unwrap_or_default();
                         (m.held(), ids)
                     }))
-                    .child(keyboard::legend(&t)),
+                    .child(keyboard::legend(&t))
+                    .child(answer(store, &t)),
             );
         }
 

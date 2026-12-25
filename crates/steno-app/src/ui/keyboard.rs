@@ -143,9 +143,23 @@ impl Board {
     }
 }
 
+/// [`live_at_start`], centred: for a drill, where the word above and the
+/// feedback below are.
+pub fn live(
+    store: Store,
+    inset: f32,
+    keys: impl Fn(&Model) -> (Vec<String>, Vec<String>) + 'static,
+) -> AnyElement {
+    view()
+        .items_center()
+        .flex_shrink_0()
+        .child(live_at_start(store, inset, keys))
+        .into_element()
+}
+
 /// A keyboard that follows the model: `keys` picks the held and hinted steno
 /// ids. `inset` is how much narrower than the panel its container is.
-pub fn live(
+pub fn live_at_start(
     store: Store,
     inset: f32,
     keys: impl Fn(&Model) -> (Vec<String>, Vec<String>) + 'static,
