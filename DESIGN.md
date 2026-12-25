@@ -137,22 +137,26 @@ marked wrong.
   permission, no double-typing because no text widget is focused); system-wide
   reads a global `rdev` capture thread and injects via `enigo`.
 - **Suppression by grabbing, with observing as the fallback.** `rdev::grab`
-  consumes the keys it takes: on Linux via evdev (which sits below the display
-  server, so X11 and Wayland behave identically), on Windows a low-level hook,
-  on macOS a `CGEventTap`. All three are gated by the OS, so when permission is
-  missing anysteno drops to `rdev::listen` — observing only — and names the
-  missing permission instead of pretending the keys were held back.
+  consumes the keys it takes: on Linux via evdev, on Windows a low-level hook,
+  on macOS a `CGEventTap`. When it fails, usually because the OS withholds
+  permission, anysteno drops to `rdev::listen` — observing only — and gives the
+  reason instead of pretending the keys were held back. evdev sits below the
+  display server, but rdev 0.5.3 also opens an X display to grab, and its Linux
+  `listen` is XRecord, so a Wayland session without XWayland has neither. That
+  is `Status::Unavailable`, not a kind of observing: observing promises that
+  keystrokes still arrive.
 - **Only the pack's own keys are ever consumed, and the policy fails open.** The
   decision lives in `capture::Policy`, which is shared with the capture thread
   and read on every keystroke. Anything unbound — Escape, modifiers, Tab,
   function keys — always passes through, so a capture cannot trap the user; and
   a poisoned lock resolves to "pass the key on", because letting a keystroke
   through is an annoyance while swallowing one is not.
-- **Grab is confirmed by the absence of failure.** It either refuses during
-  setup or blocks forever; there is no success signal. The backend therefore
-  starts as `Starting` and settles to `Suppressing` only after a grace period
-  with no error, rather than being guessed at start-up — a slow refusal would
-  otherwise be read as success and leave no capture running at all.
+- **Grab is confirmed by the absence of failure, and only until it fails.** There
+  is no success signal, so the status stays `NotStarted` until a grace period
+  passes with no error, and only then becomes `Suppressing`. Grab can still fail
+  after that, or end without an error, so the capture is polled for as long as
+  the user is in system-wide mode; a capture thread that has ended counts as a
+  failure whether or not it gave a reason.
 - **Extensibility via files, not plugins.** A language is a folder; adding one
   never recompiles the binary. This satisfies "extend itself" and "user
   customizable dictionary" with one mechanism.
@@ -194,22 +198,24 @@ marked wrong.
 
 ## Testing
 
-`steno-core` has 96 unit tests covering hyphenation, stroke parsing and its
+`steno-core` has 99 unit tests covering hyphenation, stroke parsing and its
 round-trip against rendering, chord accumulation (including
 staggered/duplicate/reset), greedy multi-stroke translation, pack
 parsing/errors/overlays, reverse-index ranking and tie-breaking, curriculum
-generation against both shipped packs, drill state, statistics, and recognising superseded shipped files, plus 37
-integration tests for the formatter: 36 in `tests/format.rs`, including undo
-replayed over multi-byte text and unspaced languages, and one in
-`tests/format_memory.rs` that counts allocations to keep undo history
-linear. The `steno-app` layer adds 31: one
+generation against both shipped packs, drill state, statistics, and
+recognising superseded shipped files, plus 44 integration tests: 36 for the
+formatter in `tests/format.rs`, including undo replayed over multi-byte text and
+unspaced languages, seven in `tests/bare_characters.rs` for dictionaries that
+spell with bare characters, and one in `tests/format_memory.rs` that counts
+allocations to keep undo history linear. The `steno-app` layer adds 46: one
 headless test per screen and for the keyboard view, chords, formatted output in
 English and Japanese, and text fields (11, through `nsh_testing::Headless` and
-the model), settings migration, progress tracking and refreshing shipped packs
-(5), the
+the model), packs that spell with bare characters (5), settings migration,
+progress tracking and refreshing shipped packs (5), the
 embedded font's coverage of the shipped packs (2), the keyboard drawing (2),
-theme colour blending (1), physical key mapping (3), and the suppression policy
-(7). They need no display and run in about a second.
+theme colour blending (1), physical key mapping (3), the suppression policy
+(7), and what the user is told when capture fails (10, on a fake capture). They
+need no display and run in about a second.
 
 Two invariants are asserted against the shipped packs specifically:
 
@@ -244,7 +250,8 @@ The OS bindings themselves: `rdev::grab` cannot run without `/dev/input`, and
 enigo's Wayland backend needs a live compositor session. Those paths are
 exercised only by running anysteno on a real desktop. What *is* covered is
 everything around them — the policy that decides what to consume, the fallback
-when grab refuses, and the wording shown for each failure.
+when a backend fails, and that the failure reaches the screen. The advice given
+for each grab error is not.
 
 ## Build
 

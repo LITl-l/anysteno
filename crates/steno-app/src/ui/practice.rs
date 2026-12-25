@@ -176,6 +176,10 @@ fn suppression_note(t: &Theme, status: &Status) -> Text {
             format!("The letters you press also reach the other app: {reason}."),
             t.mid,
         ),
+        Status::Unavailable(reason) => (
+            format!("The keys you press are not being captured: {reason}."),
+            t.err,
+        ),
     };
     small(t, &text, colour)
 }
