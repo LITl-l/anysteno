@@ -31,7 +31,7 @@ struct Page {
     lessons_done: usize,
     enabled: bool,
     packs_dir: String,
-    warnings: Vec<String>,
+    problems: Vec<String>,
 }
 
 fn page(m: &Model) -> Page {
@@ -59,7 +59,7 @@ fn page(m: &Model) -> Page {
         lessons_done: m.settings.lessons_done(&active.code),
         enabled: m.settings.enabled,
         packs_dir: m.paths.packs_dir.display().to_string(),
-        warnings: m.warnings.clone(),
+        problems: m.problems(),
     }
 }
 
@@ -209,10 +209,10 @@ fn engine(store: Store, p: &Page) -> View {
 
 fn files(store: Store, p: &Page) -> View {
     let t = &p.theme;
-    let status = if p.warnings.is_empty() {
+    let status = if p.problems.is_empty() {
         chip(t, "all loaded", t.ok)
     } else {
-        chip(t, &format!("{} problem(s)", p.warnings.len()), t.err)
+        chip(t, &format!("{} problem(s)", p.problems.len()), t.err)
     };
     let mut c = card(t)
         .child(row().child(section(t, "Packs on disk")).child(status))
@@ -222,8 +222,8 @@ fn files(store: Store, p: &Page) -> View {
             "Add a folder here to add a language. Drop a user.json beside any dict.json to \
              override or add words.",
         ));
-    for warning in &p.warnings {
-        c = c.child(small(t, warning, t.err));
+    for problem in &p.problems {
+        c = c.child(small(t, problem, t.err));
     }
     c.child(row().child(button(t, "Reload packs", move || {
         store.write(|m| m.reload_packs())

@@ -64,7 +64,7 @@ fn start_root(root: Root) -> Headless {
 }
 
 fn saved(dir: &PathBuf) -> Settings {
-    Paths::at(dir.clone()).load_settings()
+    Paths::at(dir.clone()).load_settings().settings
 }
 
 fn english() -> Pack {
@@ -265,6 +265,31 @@ fn keyboard_view_shows_resting_keys_and_navigation_switches_screens() {
     app.press("Dictionary").unwrap();
     app.wait_for("id:search").unwrap();
     assert_eq!(count(&app, "id:keyboard"), 0, "no keyboard until a word is chosen");
+}
+
+#[test]
+fn file_problems_are_shown_on_screen_with_where_the_backup_is() {
+    let dir = profile("damaged-settings", Some("{ damaged"));
+    let backup = dir.join("settings.damaged.json").display().to_string();
+    let mut app = start(&dir);
+    // In the status bar at once, whatever the screen, and kept in Settings.
+    app.wait_for("Welcome to anysteno").unwrap();
+    let problems = Model::new(boot(Paths::at(dir.clone()))).problems();
+    assert!(problems[0].contains(&backup), "{problems:?}");
+    assert!(app.shows(&problems[0]));
+    app.press("Start the first lesson").unwrap();
+    app.press("Settings").unwrap();
+    app.wait_for("1 problem(s)").unwrap();
+
+    let dir = profile("unsaved-settings", Some(&returning("Settings")));
+    let file = dir.join("settings.json");
+    let mut app = start(&dir);
+    app.wait_for("all loaded").unwrap();
+    // A folder in its place: a save fails on every system.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    app.press("Light").unwrap();
+    app.wait_for("1 problem(s)").unwrap();
 }
 
 // --- the model, for what the driver's keyboard cannot play ----------------------

@@ -4,9 +4,13 @@
 //!
 //! The app never overwrites a file the user may have edited, so a copy written
 //! by an earlier release would otherwise stay on disk forever. [`SUPERSEDED`]
-//! lists the earlier shipped versions: a file on disk that is byte-for-byte one
-//! of them was never touched by the user and can be replaced with the current
-//! one ([`is_superseded`]).
+//! lists the earlier shipped versions: a file on disk that is one of them was
+//! never touched by the user and can be replaced with the current one
+//! ([`is_superseded`]). The same goes for a file whose writing was interrupted
+//! ([`EmbeddedPack::is_cut_short`]).
+//!
+//! Line ends do not count in either comparison. Windows builds used to embed,
+//! and so write, these files with CRLF.
 
 use crate::pack::{Pack, PackError};
 
@@ -31,6 +35,38 @@ impl EmbeddedPack {
             ("layout.toml", self.layout_toml),
             ("dict.json", self.dict_json),
         ]
+    }
+
+    /// Whether `contents` is what an interrupted write of `file` leaves: the
+    /// beginning of a shipped version, and no longer usable. A cut that still
+    /// loads may be a user who deleted the last lines, so it is not claimed.
+    pub fn is_cut_short(&self, file: &str, contents: &[u8]) -> bool {
+        let mut shipped = self
+            .files()
+            .into_iter()
+            .chain(
+                SUPERSEDED
+                    .iter()
+                    .filter(|(code, ..)| *code == self.code)
+                    .map(|&(_, name, text)| (name, text)),
+            )
+            .filter(|(name, _)| *name == file);
+        // A cut can also fall between the two bytes of a line end.
+        let start = with_lf(contents.strip_suffix(b"\r").unwrap_or(contents));
+        let cut = |text: &str| {
+            let text = with_lf(text.as_bytes());
+            start.len() < text.len() && text.starts_with(&start)
+        };
+        if !shipped.any(|(_, text)| cut(text)) {
+            return false;
+        }
+        let Ok(contents) = std::str::from_utf8(contents) else {
+            return true;
+        };
+        let [pack, layout, dict] = self
+            .files()
+            .map(|(name, text)| if name == file { contents } else { text });
+        Pack::from_strs(pack, layout, dict, None).is_err()
     }
 }
 
@@ -63,12 +99,25 @@ pub const SUPERSEDED: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Whether `contents` is exactly an earlier shipped version of `file` in the
-/// official pack `code`, and so safe to replace with the current one.
+/// Whether `contents` is an earlier shipped version of `file` in the official
+/// pack `code`, line ends aside, and so safe to replace with the current one.
 pub fn is_superseded(code: &str, file: &str, contents: &str) -> bool {
+    let contents = with_lf(contents.as_bytes());
     SUPERSEDED
         .iter()
-        .any(|&(c, f, old)| c == code && f == file && old == contents)
+        .any(|&(c, f, old)| c == code && f == file && with_lf(old.as_bytes()) == contents)
+}
+
+/// `text` with every CRLF turned into LF. Bytes, because a cut can leave half a
+/// character.
+fn with_lf(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for (i, &byte) in text.iter().enumerate() {
+        if byte != b'\r' || text.get(i + 1) != Some(&b'\n') {
+            out.push(byte);
+        }
+    }
+    out
 }
 
 macro_rules! embed {
@@ -106,6 +155,11 @@ pub fn load_all() -> Vec<Pack> {
 mod tests {
     use super::*;
 
+    /// `text` as a Windows build used to write it.
+    fn crlf(text: &str) -> String {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    }
+
     #[test]
     fn every_shipped_pack_parses() {
         let packs = load_all();
@@ -135,6 +189,50 @@ mod tests {
             "dict.json",
             &format!("{old} ")
         ));
+    }
+
+    /// What `.gitattributes` is for: without it a Windows build embeds CRLF.
+    #[test]
+    fn shipped_files_have_the_same_line_ends_on_every_system() {
+        let current = EMBEDDED.iter().flat_map(EmbeddedPack::files);
+        let old = SUPERSEDED.iter().map(|&(_, file, text)| (file, text));
+        for (file, text) in current.chain(old) {
+            assert!(!text.contains('\r'), "{file} was checked out with CRLF");
+        }
+    }
+
+    #[test]
+    fn a_shipped_file_with_windows_line_ends_is_still_recognised() {
+        for &(code, file, old) in SUPERSEDED {
+            assert!(is_superseded(code, file, &crlf(old)), "{code}/{file}");
+            let edited = format!("{} ", crlf(old));
+            assert!(!is_superseded(code, file, &edited), "{code}/{file}");
+        }
+        for pack in EMBEDDED {
+            for (file, text) in pack.files() {
+                assert!(!is_superseded(pack.code, file, &crlf(text)), "{file}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_file_with_windows_line_ends_is_still_recognised() {
+        let en = embedded("en-beginner").unwrap();
+        let layout = crlf(en.layout_toml);
+        let in_a_line = layout.find("KeyQ").unwrap() + 2;
+        // Between the two bytes of a line end, so what is left does not load.
+        let in_a_line_end = layout.trim_end().rfind('\n').unwrap();
+        for at in [in_a_line, in_a_line_end] {
+            let left = &layout[..at];
+            assert!(en.is_cut_short("layout.toml", left.as_bytes()), "{at}");
+            // Broken as well, but by someone's own words.
+            let edited = left.replacen("steno", "my", 1);
+            assert!(!en.is_cut_short("layout.toml", edited.as_bytes()), "{at}");
+        }
+        // The last keys deleted: this still loads.
+        let fewer_keys = &layout[..in_a_line_end - 1];
+        assert!(!en.is_cut_short("layout.toml", fewer_keys.as_bytes()));
+        assert!(!en.is_cut_short("layout.toml", layout.as_bytes()));
     }
 
     #[test]

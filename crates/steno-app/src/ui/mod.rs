@@ -145,7 +145,7 @@ fn window(model: Model) -> impl IntoElement {
     // The global capture is polled off the key-event path: rdev's thread feeds
     // a channel, and this drains it on the engine thread.
     set_interval(CAPTURE_POLL, move || store.write_if(Model::tick));
-    set_interval(WINDOW_SAVE, move || store.quietly(Model::save_window_if_changed));
+    set_interval(WINDOW_SAVE, move || store.write_if(Model::save_window_if_changed));
 
     let mut attributes = nsh_core::desktop::WindowAttributes::default();
     attributes.min_size = Some(Some(nsh_core::geometry::size(
@@ -267,7 +267,7 @@ fn nav(store: Store) -> impl IntoElement {
         theme: m.theme(),
         pack: m.pack().name.clone(),
         screen: m.settings.screen,
-        issues: m.warnings.len(),
+        issues: m.problems().len(),
         enabled: m.settings.enabled,
     });
     dynamic(move || {
@@ -289,7 +289,7 @@ fn nav(store: Store) -> impl IntoElement {
             footer = footer.child(small(&t, "translation off", t.mid));
         }
         if n.issues > 0 {
-            footer = footer.child(small(&t, &format!("{} pack issue(s)", n.issues), t.err));
+            footer = footer.child(small(&t, &format!("{} file problem(s)", n.issues), t.err));
         }
         view()
             .w(px(NAV_WIDTH))

@@ -182,9 +182,12 @@ marked wrong.
   state and running words together.
 - **Shipped packs on disk are refreshed only when untouched.** The official
   packs are written to the config folder once and the user may edit them, so a
-  file is replaced only when it is byte-for-byte a version an earlier release
-  shipped (`defaults::SUPERSEDED`). Without this, a release that changes a
-  shipped pack would never reach anyone who already ran anysteno.
+  file is replaced only when it is a version an earlier release shipped
+  (`defaults::SUPERSEDED`), or the beginning of a shipped version that no longer
+  loads, which is what an interrupted write leaves. Without this, a release that
+  changes a shipped pack would never reach anyone who already ran anysteno. Line
+  ends do not count: `.gitattributes` keeps the embedded files at LF everywhere,
+  but earlier Windows builds wrote CRLF.
 - **Injection is confined to the Practice screen.** A drill's answers appearing
   in whatever window happens to be behind anysteno would be a nasty surprise.
 - **Kana are embedded, kanji are not.** A ~36 KB subset of Noto Sans CJK (CJK
@@ -198,7 +201,7 @@ marked wrong.
 
 ## Testing
 
-`steno-core` has 99 unit tests covering hyphenation, stroke parsing and its
+`steno-core` has 104 unit tests covering hyphenation, stroke parsing and its
 round-trip against rendering, chord accumulation (including
 staggered/duplicate/reset), greedy multi-stroke translation, pack
 parsing/errors/overlays, reverse-index ranking and tie-breaking, curriculum
@@ -207,15 +210,15 @@ recognising superseded shipped files, plus 44 integration tests: 36 for the
 formatter in `tests/format.rs`, including undo replayed over multi-byte text and
 unspaced languages, seven in `tests/bare_characters.rs` for dictionaries that
 spell with bare characters, and one in `tests/format_memory.rs` that counts
-allocations to keep undo history linear. The `steno-app` layer adds 46: one
+allocations to keep undo history linear. The `steno-app` layer adds 71: one
 headless test per screen and for the keyboard view, chords, formatted output in
-English and Japanese, and text fields (11, through `nsh_testing::Headless` and
-the model), packs that spell with bare characters (5), settings migration,
-progress tracking and refreshing shipped packs (5), the
-embedded font's coverage of the shipped packs (2), the keyboard drawing (2),
-theme colour blending (1), physical key mapping (3), the suppression policy
-(7), and what the user is told when capture fails (10, on a fake capture). They
-need no display and run in about a second.
+English and Japanese, text fields, and file problems (12, through
+`nsh_testing::Headless` and the model), packs that spell with bare characters
+(6), damaged, missing and unwritable files (23), settings migration, progress
+tracking and refreshing shipped packs (5), the embedded font's coverage of the
+shipped packs (2), the keyboard drawing (2), theme colour blending (1), physical
+key mapping (3), the suppression policy (7), and what the user is told when capture
+fails (10, on a fake capture). They need no display and run in about a second.
 
 Two invariants are asserted against the shipped packs specifically:
 
