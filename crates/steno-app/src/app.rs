@@ -19,7 +19,7 @@ use steno_core::{
 
 use crate::platform::capture;
 use crate::platform::inject::Injector;
-use crate::platform::keymap::{is_space, nsh_key_name};
+use crate::platform::keymap::{is_layout_name, is_space, nsh_key_name};
 use crate::state::{load_packs, LoadedPacks, LoadedSettings, Mode, Paths, Screen, Settings};
 use crate::ui::learn::LearnState;
 use crate::ui::lookup::LookupState;
@@ -148,8 +148,7 @@ impl Model {
             .then(|| fallback_note(&settings.pack_code, &active.name));
         warnings.splice(0..0, fallback.clone());
         let status = settings_problem.clone().or(fallback).unwrap_or_default();
-        let curriculum = Curriculum::derive(&active);
-        let index = ReverseIndex::build(&active.dict);
+        let (index, curriculum) = teach(&active);
         let formatter = new_formatter(&active, settings.mode);
         let mut engine = Engine::new(active);
         engine.set_enabled(settings.enabled);
@@ -320,8 +319,7 @@ impl Model {
 
     /// Switch to a pack without touching the saved choice.
     fn open_pack(&mut self, pack: Pack) {
-        self.curriculum = Curriculum::derive(&pack);
-        self.index = ReverseIndex::build(&pack.dict);
+        (self.index, self.curriculum) = teach(&pack);
         self.engine.set_pack(pack);
         // A drill from the previous language would be nonsense here.
         self.learn = LearnState::default();
@@ -544,6 +542,9 @@ impl Model {
                 for t in self.engine.flush() {
                     push_translation(t, &mut events);
                 }
+                if self.settings.screen == Screen::Learn {
+                    self.learn.settle(self.engine.pack());
+                }
             }
         } else {
             if repeat {
@@ -640,8 +641,11 @@ impl Model {
         }
         match self.settings.screen {
             Screen::Learn => {
-                let pack_code = self.engine.pack().code.clone();
-                if learn::handle_events(&mut self.learn, events, &pack_code, &mut self.settings) {
+                // The drill judges the strokes itself. Left here, they would
+                // join the first word written on the Practice page.
+                self.engine.flush();
+                let pack = self.engine.pack();
+                if learn::handle_events(&mut self.learn, events, pack, &self.index, &mut self.settings) {
                     self.dirty = true;
                 }
             }
@@ -667,6 +671,18 @@ fn fallback_note(chosen: &str, open: &str) -> String {
          Your choice is kept: repair the pack and press Reload packs in Settings, or choose \
          another language there."
     )
+}
+
+/// What Learn and Dictionary need to know about a pack, built once per switch:
+/// a full Plover dictionary takes long enough to be felt.
+///
+/// Drills read this window's keys, so a name in `[map]` that the window never
+/// reports (a slip, most likely) counts as no key at all.
+fn teach(pack: &Pack) -> (ReverseIndex, Curriculum) {
+    let layout = pack.layout.restricted_to(is_layout_name);
+    let index = ReverseIndex::build(&pack.dict, &layout, &pack.undo_stroke);
+    let curriculum = Curriculum::from_index(&index, &layout, &pack.undo_stroke);
+    (index, curriculum)
 }
 
 /// Turn one engine output into events.

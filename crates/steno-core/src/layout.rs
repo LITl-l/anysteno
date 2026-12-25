@@ -47,6 +47,21 @@ impl Layout {
             .map(|(k, _)| k.as_str())
             .collect()
     }
+
+    /// Steno keys that no physical key plays, usually a slip in `[map]`.
+    pub fn unbound_keys(&self) -> impl Iterator<Item = &StenoKey> {
+        self.order.iter().filter(|k| !self.map.values().any(|id| *id == k.id))
+    }
+
+    /// The same layout with only the physical keys `keep` accepts, for a caller
+    /// that can receive just some of the keys a pack may name.
+    pub fn restricted_to(&self, keep: impl Fn(&str) -> bool) -> Layout {
+        let map = self.map.iter().filter(|(physical, _)| keep(physical));
+        Layout {
+            order: self.order.clone(),
+            map: map.map(|(k, v)| (k.clone(), v.clone())).collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -88,5 +103,13 @@ mod tests {
         let mut keys = l.physical_keys_for("S-");
         keys.sort();
         assert_eq!(keys, vec!["KeyA", "KeyQ"]);
+    }
+
+    #[test]
+    fn a_steno_key_is_unbound_once_its_last_physical_key_is_gone() {
+        let unbound = |l: &Layout| l.unbound_keys().map(|k| k.id.clone()).collect::<Vec<_>>();
+        assert!(unbound(&layout()).is_empty());
+        assert!(unbound(&layout().restricted_to(|k| k != "KeyQ")).is_empty());
+        assert_eq!(unbound(&layout().restricted_to(|k| k == "KeyC")), ["S-"]);
     }
 }

@@ -44,14 +44,16 @@ impl StenoKey {
 /// Unknown ids in `present` are ignored. Returns an empty string if nothing in
 /// `order` is present.
 pub fn render_stroke(order: &[StenoKey], present: &BTreeSet<String>) -> String {
-    let has_mid = order
-        .iter()
-        .any(|k| k.bank == Bank::Mid && present.contains(&k.id));
+    render(order, |id| present.contains(id))
+}
+
+fn render(order: &[StenoKey], present: impl Fn(&str) -> bool) -> String {
+    let has_mid = order.iter().any(|k| k.bank == Bank::Mid && present(&k.id));
 
     let mut out = String::new();
     let mut hyphen_done = false;
     for key in order {
-        if !present.contains(&key.id) {
+        if !present(&key.id) {
             continue;
         }
         // Insert the disambiguating hyphen once, before the first right-bank
@@ -66,8 +68,10 @@ pub fn render_stroke(order: &[StenoKey], present: &BTreeSet<String>) -> String {
 }
 
 /// The inverse of [`render_stroke`]: recover the steno key ids that make up a
-/// canonical stroke string. Returns `None` if the stroke does not spell out
-/// cleanly in this layout (an unknown letter, or letters out of steno order).
+/// canonical stroke string. Returns `None` for anything the renderer would not
+/// write: an unknown letter, letters out of steno order, or a hyphen missing or
+/// out of place. The engine looks up what it rendered, so the entry `KT` is
+/// dead: holding those keys gives `K-T`.
 ///
 /// This is unambiguous *only* because strokes are written in canonical order:
 /// walking `order` with a cursor into the string is what distinguishes the
@@ -98,7 +102,7 @@ pub fn parse_stroke(order: &[StenoKey], stroke: &str) -> Option<Vec<String>> {
         }
     }
 
-    rest.is_empty().then_some(ids)
+    (rest.is_empty() && render(order, |id| ids.iter().any(|i| i == id)) == stroke).then_some(ids)
 }
 
 /// Parse a whole dictionary key (`"KAT/-S"`) into per-stroke key ids. Returns
@@ -201,6 +205,15 @@ mod tests {
     #[test]
     fn out_of_order_letters_fail_to_parse() {
         assert_eq!(parsed("AK"), None);
+    }
+
+    /// Holding these keys renders differently, so the engine never sees them
+    /// spelled like this.
+    #[test]
+    fn a_misplaced_hyphen_fails_to_parse() {
+        for stroke in ["KT", "KA-", "KA-T", "K-", "-"] {
+            assert_eq!(parsed(stroke), None, "{stroke}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! new word doesn't work.
 
 use nsh_core::prelude::*;
+use steno_core::StenoKey;
 
 use super::theme::{blend, font, Theme, ThemeMode, RADIUS, SPACE_MD, SPACE_SM};
 use super::{
@@ -11,6 +12,7 @@ use super::{
     space, Store,
 };
 use crate::app::Model;
+use crate::platform::keymap::is_layout_name;
 
 /// Everything the screen reports on.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,7 +28,10 @@ struct Page {
     steno_keys: usize,
     undo_stroke: String,
     font_status: String,
+    /// Steno keys missing from the diagram that some key does play.
     unrendered: Vec<String>,
+    /// Steno keys that no key in this window plays.
+    unbound: Vec<String>,
     show_hints: bool,
     lessons_done: usize,
     enabled: bool,
@@ -36,6 +41,10 @@ struct Page {
 
 fn page(m: &Model) -> Page {
     let active = m.pack();
+    let ids = |keys: Vec<&StenoKey>| keys.iter().map(|k| k.id.clone()).collect();
+    let (unrendered, unbound) = keyboard::unrendered_keys(&active.layout)
+        .into_iter()
+        .partition(|k| active.layout.physical_keys_for(&k.id).into_iter().any(is_layout_name));
     Page {
         theme: m.theme(),
         mode: m.settings.theme,
@@ -51,10 +60,8 @@ fn page(m: &Model) -> Page {
         steno_keys: active.layout.order().len(),
         undo_stroke: active.undo_stroke.clone(),
         font_status: m.font_status.clone(),
-        unrendered: keyboard::unrendered_keys(&active.layout)
-            .iter()
-            .map(|k| k.id.clone())
-            .collect(),
+        unrendered: ids(unrendered),
+        unbound: ids(unbound),
         show_hints: m.settings.show_hints,
         lessons_done: m.settings.lessons_done(&active.code),
         enabled: m.settings.enabled,
@@ -154,6 +161,17 @@ fn language(store: Store, p: &Page, open: bool, menu_open: Signal<bool>) -> View
             t.mid,
         ));
     }
+    if !p.unbound.is_empty() {
+        c = c.child(small(
+            t,
+            &format!(
+                "No key plays: {}. Lessons leave out the words that need them; check [map] in \
+                 the pack's layout.toml.",
+                p.unbound.join(", ")
+            ),
+            t.mid,
+        ));
+    }
     c
 }
 
@@ -175,7 +193,10 @@ fn learning(store: Store, p: &Page) -> View {
             row()
                 .child(muted(
                     t,
-                    &format!("{} lessons finished in this pack.", p.lessons_done),
+                    &match p.lessons_done {
+                        1 => "1 lesson finished in this pack.".to_string(),
+                        n => format!("{n} lessons finished in this pack."),
+                    },
                 ))
                 .child(button(t, "Reset progress", move || {
                     store.write(|m| m.reset_progress())

@@ -13,11 +13,14 @@
 //! The result is a typing-tutor progression that adapts to whatever dictionary
 //! the user supplies, including one they wrote themselves.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
+use crate::dictionary::{Dictionary, Translation, Translator};
+use crate::layout::Layout;
 use crate::pack::Pack;
 use crate::reverse::ReverseIndex;
-use crate::stroke::{parse_stroke_sequence, Bank, StenoKey};
+use crate::stroke::{parse_stroke, Bank, StenoKey};
 
 /// How many keys a lesson introduces at once.
 const CHUNK: usize = 4;
@@ -89,19 +92,37 @@ pub struct Curriculum {
     lessons: Vec<Lesson>,
 }
 
-/// A dictionary entry that survived parsing, with the steno keys it needs.
-struct Candidate {
-    text: String,
-    strokes: Vec<String>,
-    keys: HashSet<String>,
+/// A dictionary entry worth drilling, with the steno keys it needs.
+struct Candidate<'a> {
+    text: &'a str,
+    strokes: &'a [String],
+    /// Parsed on first use: a full Plover dictionary fills its lessons from the
+    /// first few hundred of its hundred thousand candidates.
+    keys: OnceCell<HashSet<String>>,
+}
+
+impl Candidate<'_> {
+    fn keys(&self, order: &[StenoKey]) -> &HashSet<String> {
+        self.keys.get_or_init(|| {
+            let parsed = self.strokes.iter().filter_map(|s| parse_stroke(order, s));
+            parsed.flatten().collect()
+        })
+    }
 }
 
 impl Curriculum {
     /// Build the progression for `pack`.
     pub fn derive(pack: &Pack) -> Curriculum {
-        let order = pack.layout.order();
-        let candidates = candidates(pack);
-        let chunks = key_chunks(order, &pack.undo_stroke);
+        let index = ReverseIndex::build(&pack.dict, &pack.layout, &pack.undo_stroke);
+        Self::from_index(&index, &pack.layout, &pack.undo_stroke)
+    }
+
+    /// [`derive`](Curriculum::derive) for a caller that already has the pack's
+    /// index, which on a full Plover dictionary is slow to build twice.
+    pub fn from_index(index: &ReverseIndex, layout: &Layout, undo_stroke: &str) -> Curriculum {
+        let order = layout.order();
+        let candidates = candidates(index);
+        let chunks = key_chunks(layout, undo_stroke);
 
         let mut lessons: Vec<Lesson> = Vec::new();
         // The undo key counts as available from the start: it is never *taught*
@@ -109,7 +130,7 @@ impl Curriculum {
         // legitimately use it inside a longer stroke, and such entries must
         // still be reachable.
         let mut introduced: HashSet<String> = HashSet::new();
-        introduced.insert(pack.undo_stroke.clone());
+        introduced.insert(undo_stroke.to_string());
         let mut used_texts: HashSet<String> = HashSet::new();
         // Keys from chunks that were too thin to stand alone, awaiting a lesson.
         let mut pending: Vec<StenoKey> = Vec::new();
@@ -120,7 +141,7 @@ impl Curriculum {
             }
             pending.extend(chunk);
 
-            let items = select(&candidates, &introduced, Some(&pending), &used_texts);
+            let items = select(&candidates, order, &introduced, Some(&pending), &used_texts);
             if items.len() < MIN_ITEMS {
                 continue; // carry `pending` into the next chunk
             }
@@ -138,7 +159,7 @@ impl Curriculum {
         // construction (nothing new is introduced after the loop), so fold it
         // into the last lesson rather than ending on a one-word screen.
         if !pending.is_empty() {
-            let items = select(&candidates, &introduced, Some(&pending), &used_texts);
+            let items = select(&candidates, order, &introduced, Some(&pending), &used_texts);
             if !items.is_empty() {
                 for item in &items {
                     used_texts.insert(item.text.clone());
@@ -160,7 +181,7 @@ impl Curriculum {
         // every key is introduced by now, so no later lesson would ever pick
         // them up. Spill them into review lessons instead of dropping them.
         while lessons.len() < MAX_LESSONS {
-            let items = select(&candidates, &introduced, None, &used_texts);
+            let items = select(&candidates, order, &introduced, None, &used_texts);
             if items.is_empty() {
                 break;
             }
@@ -201,44 +222,21 @@ impl Curriculum {
 /// it. Offering both would set a target that cannot be marked wrong. Outer
 /// whitespace is ignored for the same reason: a learner cannot see it, so a
 /// second word differing only there would be the first one asked again.
-fn candidates(pack: &Pack) -> Vec<Candidate> {
-    let order = pack.layout.order();
-    let index = ReverseIndex::build(&pack.dict);
-
+fn candidates(index: &ReverseIndex) -> Vec<Candidate<'_>> {
     let mut out: Vec<Candidate> = index
         .best_entries()
         // Nothing to see means nothing to ask for: `{-|}` renders as nothing and
         // `{^ ^}` as a bare space, so the prompt would look blank.
         .filter(|e| !e.text.trim().is_empty())
-        .filter(|e| e.key() != pack.undo_stroke)
-        .filter_map(|e| {
-            // A stroke that doesn't parse can't be shown as a hint, and is a
-            // sign of a typo in a hand-written dictionary. Skip it rather than
-            // drill something unreachable.
-            let keys: HashSet<String> = parse_stroke_sequence(order, &e.key())?
-                .into_iter()
-                .flatten()
-                .collect();
-            (!keys.is_empty()).then(|| Candidate {
-                text: e.text.clone(),
-                strokes: e.strokes.clone(),
-                keys,
-            })
-        })
+        .map(|e| Candidate { text: &e.text, strokes: &e.strokes, keys: OnceCell::new() })
         .collect();
 
-    out.sort_by(|a, b| {
-        let cost = |c: &Candidate| {
-            (
-                c.strokes.len(),
-                c.strokes.join("/").chars().count(),
-                c.text.clone(),
-            )
-        };
-        cost(a).cmp(&cost(b))
+    out.sort_by_cached_key(|c| {
+        let letters: usize = c.strokes.iter().map(|s| s.chars().count()).sum();
+        (c.strokes.len(), letters, c.text)
     });
     let mut seen = HashSet::new();
-    out.retain(|c| seen.insert(c.text.trim().to_string()));
+    out.retain(|c| seen.insert(c.text.trim()));
     out
 }
 
@@ -249,6 +247,7 @@ fn candidates(pack: &Pack) -> Vec<Candidate> {
 /// lifts that restriction, for review lessons where every key is already known.
 fn select(
     candidates: &[Candidate],
+    order: &[StenoKey],
     introduced: &HashSet<String>,
     new: Option<&[StenoKey]>,
     used_texts: &HashSet<String>,
@@ -257,16 +256,16 @@ fn select(
         new.map(|keys| keys.iter().map(|k| k.id.as_str()).collect());
     candidates
         .iter()
-        .filter(|c| !used_texts.contains(&c.text))
-        .filter(|c| c.keys.iter().all(|k| introduced.contains(k)))
+        .filter(|c| !used_texts.contains(c.text))
+        .filter(|c| c.keys(order).iter().all(|k| introduced.contains(k)))
         .filter(|c| match &new_ids {
-            Some(ids) => c.keys.iter().any(|k| ids.contains(k.as_str())),
+            Some(ids) => c.keys(order).iter().any(|k| ids.contains(k.as_str())),
             None => true,
         })
         .take(MAX_ITEMS)
         .map(|c| LessonItem {
-            text: c.text.clone(),
-            strokes: c.strokes.clone(),
+            text: c.text.to_string(),
+            strokes: c.strokes.to_vec(),
         })
         .collect()
 }
@@ -278,11 +277,15 @@ fn select(
 /// decides hyphenation), which in practice means the vowels — and almost no
 /// dictionary entry is reachable without one. Teaching it early is what makes
 /// lesson two produce words instead of isolated letters.
-fn key_chunks(order: &[StenoKey], undo_stroke: &str) -> Vec<Vec<StenoKey>> {
+///
+/// Keys that nothing plays are left out: no word using one can be drilled.
+fn key_chunks(layout: &Layout, undo_stroke: &str) -> Vec<Vec<StenoKey>> {
+    let unbound: HashSet<&str> = layout.unbound_keys().map(|k| k.id.as_str()).collect();
     let bank = |b: Bank| -> Vec<StenoKey> {
-        order
+        layout
+            .order()
             .iter()
-            .filter(|k| k.bank == b && k.id != undo_stroke)
+            .filter(|k| k.bank == b && k.id != undo_stroke && !unbound.contains(k.id.as_str()))
             .cloned()
             .collect()
     };
@@ -308,6 +311,14 @@ pub enum DrillOutcome {
     Wrong,
 }
 
+/// The verdict on one attempt at a word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub outcome: DrillOutcome,
+    /// What the strokes wrote, so a mistake can be named.
+    pub wrote: Vec<Translation>,
+}
+
 /// A run through one lesson's items. Holds position and per-item attempts;
 /// timing and scoring live in [`crate::stats::SessionStats`].
 #[derive(Debug, Clone, Default)]
@@ -315,6 +326,8 @@ pub struct Drill {
     items: Vec<LessonItem>,
     at: usize,
     attempts: usize,
+    /// Strokes of the current word so far, while it still needs more.
+    waiting: Vec<String>,
 }
 
 impl Drill {
@@ -323,6 +336,7 @@ impl Drill {
             items: lesson.items.clone(),
             at: 0,
             attempts: 0,
+            waiting: Vec::new(),
         }
     }
 
@@ -331,15 +345,91 @@ impl Drill {
         self.items.get(self.at)
     }
 
+    /// Judge one stroke. `None` means there is no verdict yet: the current word
+    /// needs more strokes (see [`waiting`](Drill::waiting)), or the drill is
+    /// already finished. `index` must be that of `dict`.
+    ///
+    /// This is deliberately not the [`Translator`]'s greedy longest match. That
+    /// holds a finished word back whenever it also starts a longer entry, and
+    /// then lets the next answer join it. A translator has to, since it cannot
+    /// know what is being written; a drill does know.
+    pub fn stroke(&mut self, dict: &Dictionary, index: &ReverseIndex, stroke: &str) -> Option<Answer> {
+        let target = self.current()?.text.clone();
+        let mut played = std::mem::take(&mut self.waiting);
+        played.push(stroke.to_string());
+
+        // The answer may follow a false start that was still being waited on.
+        for from in 0..played.len() {
+            let strokes = &played[from..];
+            let Some(text) = dict.lookup(&strokes.join("/")) else {
+                continue;
+            };
+            if self.is_answer(text) {
+                self.submit(text);
+                return Some(Answer {
+                    outcome: DrillOutcome::Correct,
+                    wrote: vec![Translation::Text {
+                        strokes: strokes.to_vec(),
+                        text: text.to_string(),
+                    }],
+                });
+            }
+        }
+
+        let can_become_target = |strokes: &[String]| {
+            index
+                .spellings(&target)
+                .iter()
+                .any(|e| e.chordable && e.strokes.starts_with(strokes))
+        };
+        let keep = (0..played.len())
+            .find(|&from| can_become_target(&played[from..]))
+            .unwrap_or(played.len());
+        self.waiting = played.split_off(keep);
+        (!played.is_empty()).then(|| self.miss(dict, &played))
+    }
+
+    /// Stop waiting for the rest of the current word and judge what there is.
+    pub fn settle(&mut self, dict: &Dictionary) -> Option<Answer> {
+        let played = std::mem::take(&mut self.waiting);
+        (!played.is_empty()).then(|| self.miss(dict, &played))
+    }
+
+    /// Forget the strokes being waited on, as the pack's undo stroke does.
+    pub fn take_back(&mut self) {
+        self.waiting.clear();
+    }
+
+    /// The strokes played so far of a word that needs more of them.
+    pub fn waiting(&self) -> &[String] {
+        &self.waiting
+    }
+
+    fn miss(&mut self, dict: &Dictionary, played: &[String]) -> Answer {
+        self.attempts += 1;
+        let mut translator = Translator::new();
+        let mut wrote = Vec::new();
+        for stroke in played {
+            wrote.extend(translator.push(dict, stroke.clone()));
+        }
+        wrote.extend(translator.flush(dict));
+        Answer { outcome: DrillOutcome::Wrong, wrote }
+    }
+
+    /// Whether a translation writes the current word. Targets are rendered text
+    /// (see `ReverseIndex`), so the translation is rendered the same way before
+    /// comparing: `{&c}` answers `c`.
+    fn is_answer(&self, translation: &str) -> bool {
+        self.current()
+            .is_some_and(|item| crate::format::display(translation).trim() == item.text.trim())
+    }
+
     /// Judge translated text against the current target. Returns `None` when
     /// the drill is already finished and there is nothing to answer.
     pub fn submit(&mut self, text: &str) -> Option<DrillOutcome> {
-        let target = self.current()?.text.clone();
-        // Targets are rendered text (see `ReverseIndex`), so the translation is
-        // rendered the same way before comparing: `{&c}` answers `c`.
-        if crate::format::display(text).trim() == target.trim() {
-            self.at += 1;
-            self.attempts = 0;
+        self.current()?;
+        if self.is_answer(text) {
+            self.skip();
             Some(DrillOutcome::Correct)
         } else {
             self.attempts += 1;
@@ -352,6 +442,7 @@ impl Drill {
         if self.at < self.items.len() {
             self.at += 1;
             self.attempts = 0;
+            self.waiting.clear();
         }
     }
 
@@ -377,6 +468,7 @@ impl Drill {
     pub fn restart(&mut self) {
         self.at = 0;
         self.attempts = 0;
+        self.waiting.clear();
     }
 }
 
@@ -384,6 +476,7 @@ impl Drill {
 mod tests {
     use super::*;
     use crate::defaults;
+    use crate::stroke::parse_stroke_sequence;
 
     fn en() -> Pack {
         defaults::EMBEDDED
@@ -504,7 +597,7 @@ mod tests {
                 .iter()
                 .flat_map(|l| l.items.iter().map(|i| i.text.as_str()))
                 .collect();
-            let index = ReverseIndex::build(&pack.dict);
+            let index = ReverseIndex::build(&pack.dict, &pack.layout, &pack.undo_stroke);
             for entry in index.best_entries() {
                 assert!(
                     drilled.contains(entry.text.as_str()),
@@ -605,6 +698,43 @@ mod tests {
         assert_eq!(taught(&pack), ["ka"]);
     }
 
+    /// Every way a dictionary key can be impossible to play: letters out of
+    /// steno order, a missing or stray hyphen, an unknown letter, the undo
+    /// stroke, and undo or nothing at all as one of several strokes.
+    const UNPLAYABLE: [&str; 8] = ["AK", "KT", "KA-", "K7", "*", "K/*", "KA/", "KA//T"];
+
+    #[test]
+    fn a_word_is_taught_by_a_spelling_that_can_be_played() {
+        for bad in UNPLAYABLE {
+            // The good spelling is the longer one, so it wins on nothing else.
+            let pack = english_with(&format!(r#"{{"{bad}": "cat", "KAT/-S/-T/-S": "cat"}}"#));
+            let c = Curriculum::derive(&pack);
+            let strokes: Vec<_> =
+                c.lessons().iter().flat_map(|l| &l.items).map(|i| i.strokes.join("/")).collect();
+            assert_eq!(strokes, ["KAT/-S/-T/-S"], "beside {bad}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_cannot_be_played_is_not_taught() {
+        for bad in UNPLAYABLE {
+            assert!(taught(&english_with(&format!(r#"{{"{bad}": "cat"}}"#))).is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_steno_key_that_no_physical_key_plays_is_not_taught() {
+        let e = defaults::embedded("en-beginner").expect("english pack ships");
+        let layout = e.layout_toml.replace(r#"KeyU = "-F""#, r#"KeyU = "F-""#);
+        let pack = Pack::from_strs(e.pack_toml, &layout, e.dict_json, None).expect("pack parses");
+        let words = taught(&pack);
+        assert!(!words.iter().any(|w| w == "f" || w == "of"), "both need -F");
+        assert!(words.iter().any(|w| w == "or"), "the rest is still taught");
+        for l in Curriculum::derive(&pack).lessons() {
+            assert!(!l.new_keys.iter().any(|k| k.id == "-F"), "{} teaches -F", l.title());
+        }
+    }
+
     #[test]
     fn items_carry_the_strokes_that_produce_them() {
         let c = Curriculum::derive(&en());
@@ -693,6 +823,74 @@ mod tests {
         let mut d = Drill::new(&lesson(&["cat"]));
         d.submit("cat");
         assert_eq!(d.submit("cat"), None);
+    }
+
+    /// What a drill for `target` makes of each stroke in turn: `+` right, `-`
+    /// wrong, `.` no verdict yet.
+    fn judge(dict: &str, target: &str, strokes: &[&str]) -> String {
+        let pack = english_with(dict);
+        let index = ReverseIndex::build(&pack.dict, &pack.layout, &pack.undo_stroke);
+        let mut d = Drill::new(&lesson(&[target]));
+        strokes
+            .iter()
+            .map(|s| match d.stroke(&pack.dict, &index, s).map(|a| a.outcome) {
+                Some(DrillOutcome::Correct) => '+',
+                Some(DrillOutcome::Wrong) => '-',
+                None => '.',
+            })
+            .collect()
+    }
+
+    const CATS: &str = r#"{
+        "KAT": "cat", "KAT/-S": "cats", "KAT/KAT": "catkin", "KAT/KAT/-S": "catkins",
+        "HAT": "hat", "HAT/KAT": "hat cat", "-S": "{^s}", "TKOG": "dog", "HAT/-D": "cat"
+    }"#;
+
+    #[test]
+    fn a_word_is_judged_as_soon_as_it_is_right_or_cannot_be() {
+        // Each of these also starts a longer entry.
+        assert_eq!(judge(CATS, "cat", &["KAT"]), "+");
+        assert_eq!(judge(CATS, "dog", &["KAT"]), "-");
+        assert_eq!(judge(CATS, "cats", &["KAT", "-S"]), ".+");
+        assert_eq!(judge(CATS, "cats", &["KAT", "TKOG"]), ".-");
+    }
+
+    #[test]
+    fn any_spelling_of_the_word_is_accepted() {
+        assert_eq!(judge(CATS, "cat", &["HAT", "-D"]), ".+");
+    }
+
+    /// Here `HAT/KAT` and `KAT/KAT` are entries too, so joining the strokes up
+    /// would lose the right answer.
+    #[test]
+    fn a_false_start_does_not_spoil_the_right_answer_after_it() {
+        assert_eq!(judge(CATS, "cat", &["HAT", "KAT"]), ".+");
+        assert_eq!(judge(CATS, "cats", &["KAT", "KAT", "-S"]), ".-+");
+    }
+
+    #[test]
+    fn a_miss_says_what_was_written_and_counts_once() {
+        let pack = english_with(CATS);
+        let index = ReverseIndex::build(&pack.dict, &pack.layout, &pack.undo_stroke);
+        let mut d = Drill::new(&lesson(&["cats"]));
+        assert_eq!(d.stroke(&pack.dict, &index, "KAT"), None);
+        assert_eq!(d.waiting(), ["KAT"]);
+        let miss = d.stroke(&pack.dict, &index, "TKPWR").expect("a verdict");
+        assert_eq!(
+            miss.wrote,
+            [
+                Translation::Text { strokes: vec!["KAT".into()], text: "cat".into() },
+                Translation::NoMatch { stroke: "TKPWR".into() },
+            ]
+        );
+        assert_eq!((d.attempts_on_current(), d.waiting().len()), (1, 0));
+
+        d.stroke(&pack.dict, &index, "KAT");
+        d.take_back();
+        assert_eq!(d.settle(&pack.dict), None, "undo leaves nothing to judge");
+        d.stroke(&pack.dict, &index, "KAT");
+        assert!(d.settle(&pack.dict).is_some());
+        assert_eq!(d.attempts_on_current(), 2);
     }
 
     #[test]
