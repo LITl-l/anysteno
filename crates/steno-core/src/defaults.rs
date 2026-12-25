@@ -1,6 +1,12 @@
 //! The official packs, embedded in the binary so anysteno works out of the box
 //! with zero setup. They are also written to the user config dir on first run
 //! (by the app) so users can read and customize them.
+//!
+//! The app never overwrites a file the user may have edited, so a copy written
+//! by an earlier release would otherwise stay on disk forever. [`SUPERSEDED`]
+//! lists the earlier shipped versions: a file on disk that is byte-for-byte one
+//! of them was never touched by the user and can be replaced with the current
+//! one ([`is_superseded`]).
 
 use crate::pack::{Pack, PackError};
 
@@ -17,6 +23,52 @@ impl EmbeddedPack {
     pub fn load(&self) -> Result<Pack, PackError> {
         Pack::from_strs(self.pack_toml, self.layout_toml, self.dict_json, None)
     }
+
+    /// The pack's files, by the name they have on disk.
+    pub fn files(&self) -> [(&'static str, &'static str); 3] {
+        [
+            ("pack.toml", self.pack_toml),
+            ("layout.toml", self.layout_toml),
+            ("dict.json", self.dict_json),
+        ]
+    }
+}
+
+/// Files shipped by earlier releases and since replaced: (pack code, file
+/// name, contents). Add the old contents here whenever a shipped file changes.
+pub const SUPERSEDED: &[(&str, &str, &str)] = &[
+    // Before fingerspelling covered the whole alphabet (#2).
+    (
+        "en-beginner",
+        "dict.json",
+        include_str!("../superseded/en-beginner/dict.json.1"),
+    ),
+    // Before the unchordable entries HELP, PEST, REST and TEST were removed (#3).
+    (
+        "en-beginner",
+        "dict.json",
+        include_str!("../superseded/en-beginner/dict.json.2"),
+    ),
+    // Before fingerspelling became Plover glue (`{&c}`).
+    (
+        "en-beginner",
+        "dict.json",
+        include_str!("../superseded/en-beginner/dict.json.3"),
+    ),
+    // Before `spaces = false`.
+    (
+        "ja-beginner",
+        "pack.toml",
+        include_str!("../superseded/ja-beginner/pack.toml.1"),
+    ),
+];
+
+/// Whether `contents` is exactly an earlier shipped version of `file` in the
+/// official pack `code`, and so safe to replace with the current one.
+pub fn is_superseded(code: &str, file: &str, contents: &str) -> bool {
+    SUPERSEDED
+        .iter()
+        .any(|&(c, f, old)| c == code && f == file && old == contents)
 }
 
 macro_rules! embed {
@@ -61,13 +113,38 @@ mod tests {
     }
 
     #[test]
+    fn superseded_files_are_recognised_and_current_ones_are_not() {
+        for &(code, file, old) in SUPERSEDED {
+            let pack = embedded(code).expect("superseded file of a shipped pack");
+            let (_, current) = pack
+                .files()
+                .into_iter()
+                .find(|(name, _)| *name == file)
+                .expect("superseded file is one of the pack's files");
+            assert_ne!(
+                old, current,
+                "{code}/{file}: superseded copy equals the current one"
+            );
+            assert!(is_superseded(code, file, old));
+            assert!(!is_superseded(code, file, current));
+        }
+        // An edited copy belongs to the user.
+        let (_, _, old) = SUPERSEDED[0];
+        assert!(!is_superseded(
+            "en-beginner",
+            "dict.json",
+            &format!("{old} ")
+        ));
+    }
+
+    #[test]
     fn english_pack_translates_known_words() {
         let p = embedded("en-beginner").unwrap().load().unwrap();
         assert_eq!(p.dict.lookup("KAT"), Some("cat"));
         assert_eq!(p.dict.lookup("WORLD"), Some("world"));
         assert_eq!(p.dict.lookup("THE"), Some("the"));
-        // fingerspelling fallback exists
-        assert_eq!(p.dict.lookup("A"), Some("a"));
+        // fingerspelling fallback exists, as glue so letters join up
+        assert_eq!(p.dict.lookup("A"), Some("{&a}"));
     }
 
     #[test]
@@ -83,7 +160,8 @@ mod tests {
         let p = embedded("en-beginner").unwrap().load().unwrap();
         // One canonical stroke per letter a–z. Letters with a dedicated steno
         // key use it directly; the rest use short Plover-style chords so the
-        // whole alphabet is always spellable.
+        // whole alphabet is always spellable. Each is Plover glue (`{&c}`), so
+        // consecutive letters form one word instead of being spaced apart.
         let spell = [
             ('a', "A"), ('b', "-B"), ('c', "KR"), ('d', "-D"),
             ('e', "E"), ('f', "-F"), ('g', "-G"), ('h', "H"),
@@ -95,13 +173,24 @@ mod tests {
         ];
         assert_eq!(spell.len(), 26, "every letter must be covered");
         for (letter, stroke) in spell {
-            let expected = letter.to_string();
+            let expected = format!("{{&{letter}}}");
             assert_eq!(
                 p.dict.lookup(stroke),
                 Some(expected.as_str()),
                 "stroke {stroke} should fingerspell {letter}"
             );
         }
+        let spelled: Vec<&str> = ["KR", "A", "T"]
+            .iter()
+            .map(|s| p.dict.lookup(s).unwrap())
+            .collect();
+        assert_eq!(crate::format::format(&spelled), "cat");
+    }
+
+    #[test]
+    fn japanese_pack_is_written_without_spaces() {
+        assert!(embedded("en-beginner").unwrap().load().unwrap().spaces);
+        assert!(!embedded("ja-beginner").unwrap().load().unwrap().spaces);
     }
 
     /// Every shipped dictionary key must be a stroke this layout can actually

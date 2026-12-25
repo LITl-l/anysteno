@@ -61,10 +61,11 @@ pub fn handle_events(state: &mut PracticeState, events: &[StenoEvent]) {
                     state.feed.remove(0);
                 }
             }
-            StenoEvent::Text(text) => {
-                state.stats.record_item(text, true);
+            StenoEvent::Text(translation) => {
+                let text = crate::app::shown(translation);
+                state.stats.record_item(&text, true);
                 if let Some(last) = state.feed.last_mut() {
-                    last.result = Ok(text.clone());
+                    last.result = Ok(text);
                 }
             }
             StenoEvent::NoMatch(stroke) => {

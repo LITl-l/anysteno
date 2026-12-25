@@ -5,7 +5,7 @@
 //!
 //! ```text
 //!   <pack>/
-//!     pack.toml     # meta: code, name, lang, undo stroke
+//!     pack.toml     # meta: code, name, lang, undo stroke, spaces
 //!     layout.toml   # steno key order + physical->steno map
 //!     dict.json     # { "STROKE": "text", ... }
 //!     user.json     # optional overlay, wins over dict.json
@@ -34,6 +34,10 @@ pub struct Pack {
     pub description: String,
     /// The stroke (e.g. `"*"`) that means "undo the last output". Empty = none.
     pub undo_stroke: String,
+    /// Whether the language separates words with spaces. `false` for
+    /// languages such as Japanese, where every translation joins the text
+    /// directly.
+    pub spaces: bool,
     pub layout: Layout,
     pub dict: Dictionary,
 }
@@ -63,10 +67,16 @@ struct MetaFile {
     description: String,
     #[serde(default = "default_undo")]
     undo_stroke: String,
+    #[serde(default = "default_spaces")]
+    spaces: bool,
 }
 
 fn default_undo() -> String {
     "*".to_string()
+}
+
+fn default_spaces() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -92,12 +102,12 @@ impl Pack {
 
         let base: HashMap<String, String> =
             serde_json::from_str(dict_json).map_err(|e| PackError::Dict(e.to_string()))?;
-        let dict = Dictionary::from_map(base);
+        let dict = Dictionary::from_map(join_old_characters(base, meta.spaces));
         let dict = match user_json {
             Some(u) if !u.trim().is_empty() => {
                 let overlay: HashMap<String, String> =
                     serde_json::from_str(u).map_err(|e| PackError::Dict(e.to_string()))?;
-                dict.overlaid_with(&overlay)
+                dict.overlaid_with(&join_old_characters(overlay, meta.spaces))
             }
             _ => dict,
         };
@@ -108,6 +118,7 @@ impl Pack {
             lang: meta.lang,
             description: meta.description,
             undo_stroke: meta.undo_stroke,
+            spaces: meta.spaces,
             layout: Layout::new(layout_file.key, layout_file.map),
             dict,
         })
@@ -128,6 +139,40 @@ impl Pack {
         let user_json = std::fs::read_to_string(dir.join("user.json")).ok();
         Pack::from_strs(&pack_toml, &layout_toml, &dict_json, user_json.as_deref())
     }
+}
+
+/// Keep a bare single character (`c`, `.`, `か`) joined to the text before it
+/// in a file written before translations were Plover-formatted.
+///
+/// Such files spell with bare characters and belong to their users, so nothing
+/// on disk can turn them into `{&c}`. In a dictionary written for Plover a bare
+/// `a` is the article, a word. The two are told apart by which spelling is the
+/// more common in the file. Any other operator, or a mere first `{&c}`, says
+/// nothing: users add those to old files, whose letters must not change.
+///
+/// Call it once per file, before merging: `user.json` may be old where
+/// `dict.json` is not.
+fn join_old_characters(
+    mut words: HashMap<String, String>,
+    spaces: bool,
+) -> HashMap<String, String> {
+    let is_bare = |t: &str| t.chars().count() == 1;
+    let bare = words.values().filter(|t| is_bare(t)).count();
+    let glued = words.values().filter(|t| t.contains("{&")).count();
+    if !spaces || glued > bare {
+        return words;
+    }
+    for text in words.values_mut().filter(|t| is_bare(t)) {
+        // Glue, so that a `{&t}` from the other file joins it in turn, and
+        // `{*!}` for after a word, where glue alone takes a space. Not `{^}`,
+        // which would forget a pending capital.
+        *text = match text.as_str() {
+            // A meta ends at the first brace, so this one cannot be inside.
+            "}" => "\\}{*!}".to_string(),
+            c => format!("{{&{c}}}{{*!}}"),
+        };
+    }
+    words
 }
 
 #[cfg(test)]
@@ -161,6 +206,15 @@ mod tests {
         assert_eq!(p.layout.order().len(), 3);
         assert_eq!(p.layout.steno_for("KeyC"), Some("A"));
         assert_eq!(p.dict.lookup("SAT"), Some("sat"));
+    }
+
+    #[test]
+    fn words_are_spaced_unless_the_pack_says_otherwise() {
+        let p = Pack::from_strs(PACK, LAYOUT, "{}", None).unwrap();
+        assert!(p.spaces);
+        let unspaced = format!("{PACK}\nspaces = false");
+        let p = Pack::from_strs(&unspaced, LAYOUT, "{}", None).unwrap();
+        assert!(!p.spaces);
     }
 
     #[test]

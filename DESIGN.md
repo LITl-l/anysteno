@@ -62,9 +62,10 @@ screen. `steno-core` depends on nothing but `serde`.
   and the minimal edit to reach it (backspaces, then text to type), so a caller
   driving a keyboard never retypes what is already there. `{*!}` / `{*?}` act on
   the rendered text rather than on earlier translations as Plover's do. Key
-  presses (`{#…}`) and orthography rules are out of scope. **The app does not
-  use it yet:** Practice and injection still write each translation as a plain
-  string, with the spacing rule in `app.rs`.
+  presses (`{#…}`) and orthography rules are out of scope. A pack's
+  `spaces = false` (Japanese) makes every fragment join the text directly.
+  `display` renders one translation on its own (`{&c}` → `c`); that is the
+  text lessons, the reverse index and drills work with.
 - **`reverse`** — `ReverseIndex`, the dictionary read backwards: text → the
   strokes that write it. A dictionary may spell the same text several ways, so
   it also picks a *best* one (fewest strokes, then fewest characters, then
@@ -117,8 +118,8 @@ folder, so the progression is derived from the two files that already exist:
    end. Without this they would be lost: every key is taught by the last lesson,
    so no later lesson would ever pick them up.
 
-Candidates are deduplicated by output *text*, not by stroke. `en-beginner`
-spells "r" both as `R` and `-R`, and a drill can only check the text that came
+Candidates are deduplicated by rendered output *text*, not by stroke.
+`en-beginner` spells "r" both as `R` and `-R` (both `{&r}`), and a drill can only check the text that came
 out, not which key produced it — offering both would set a target that cannot be
 marked wrong.
 
@@ -158,10 +159,28 @@ marked wrong.
 - **The keyboard picture lives in the app, not the core.** `steno-core` must not
   learn what a keyboard looks like. The geometry table is keyed by the same
   platform-neutral names `layout.toml` uses, so one table renders every pack.
-- **System-wide output always leads with a space.** Whether a word is the first
+- **Output goes through the formatter, and the formatter's edits are what get
+  typed.** The Practice page is the formatter's text; injection sends each step's
+  backspaces and new text, so undo and retro operators (`{*-|}`) correct the
+  other application the same way they correct the page.
+- **A bare single character means what its file meant by it.** Packs from before
+  Plover formatting spell with bare characters; in a Plover dictionary a bare `a`
+  is a word. Files the user edited are never converted, so `pack.rs` decides at
+  load, per file: where `{&…}` entries outnumber bare characters they are words,
+  elsewhere they are read as joining. Counting glue rather than looking for any
+  operator means that adding `{^ing}` to an old `user.json` does not re-space its
+  letters. The cost is a Plover-style file with no glue, whose `a` joins; `a{}`
+  is a word in either kind.
+- **System-wide words always lead with a space.** Whether a word is the first
   one is answerable for anysteno's own buffer and unanswerable for someone
   else's document, so injection follows the usual steno space-before convention
-  rather than guessing from local state and running words together.
+  (a formatter started with `continuing()`) rather than guessing from local
+  state and running words together.
+- **Shipped packs on disk are refreshed only when untouched.** The official
+  packs are written to the config folder once and the user may edit them, so a
+  file is replaced only when it is byte-for-byte a version an earlier release
+  shipped (`defaults::SUPERSEDED`). Without this, a release that changes a
+  shipped pack would never reach anyone who already ran anysteno.
 - **Injection is confined to the Practice screen.** A drill's answers appearing
   in whatever window happens to be behind anysteno would be a nasty surprise.
 - **Kana are embedded, kanji are not.** A ~36 KB subset of Noto Sans CJK (CJK
@@ -175,15 +194,19 @@ marked wrong.
 
 ## Testing
 
-`steno-core` has 91 unit tests covering hyphenation, stroke parsing and its
+`steno-core` has 96 unit tests covering hyphenation, stroke parsing and its
 round-trip against rendering, chord accumulation (including
 staggered/duplicate/reset), greedy multi-stroke translation, pack
 parsing/errors/overlays, reverse-index ranking and tie-breaking, curriculum
-generation against both shipped packs, drill state, and statistics, plus 30
-integration tests for the formatter (`tests/format.rs`), including undo replayed
-over multi-byte text. The `steno-app` layer adds 28: one headless test per
-screen and for the keyboard view, chords and text fields (9, through
-`nsh_testing::Headless`), settings migration and progress tracking (4), the
+generation against both shipped packs, drill state, statistics, and recognising superseded shipped files, plus 37
+integration tests for the formatter: 36 in `tests/format.rs`, including undo
+replayed over multi-byte text and unspaced languages, and one in
+`tests/format_memory.rs` that counts allocations to keep undo history
+linear. The `steno-app` layer adds 31: one
+headless test per screen and for the keyboard view, chords, formatted output in
+English and Japanese, and text fields (11, through `nsh_testing::Headless` and
+the model), settings migration, progress tracking and refreshing shipped packs
+(5), the
 embedded font's coverage of the shipped packs (2), the keyboard drawing (2),
 theme colour blending (1), physical key mapping (3), and the suppression policy
 (7). They need no display and run in about a second.

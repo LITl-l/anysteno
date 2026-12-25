@@ -15,6 +15,8 @@ use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 use steno_core::{Curriculum, Pack};
 
+mod compat;
+
 use super::keyboard::{Board, KeyState};
 use crate::app::{boot, Model};
 use crate::state::{Paths, Settings};
@@ -288,8 +290,11 @@ fn every_one_stroke_word_chord_writes_its_word() {
     let chords: Vec<(String, String)> = pack
         .dict
         .entries()
-        .filter(|(s, w)| !s.contains('/') && w.len() > 1 && chord_keys(&pack, s).len() >= 2)
-        .map(|(s, w)| (s.to_string(), w.to_string()))
+        .map(|(s, w)| (s, steno_core::display(w)))
+        .filter(|(s, w)| {
+            !s.contains('/') && w.chars().count() > 1 && chord_keys(&pack, s).len() >= 2
+        })
+        .map(|(s, w)| (s.to_string(), w))
         .collect();
     assert!(!chords.is_empty(), "the shipped pack has word chords");
 
@@ -311,6 +316,50 @@ fn every_one_stroke_word_chord_writes_its_word() {
         m.key("Space", " ", true, false);
         assert_eq!(m.output(), word, "{stroke} via {codes:?}");
     }
+}
+
+/// Play one stroke of the active pack as the window reports it.
+fn chord(m: &mut Model, stroke: &str) {
+    let pack = m.pack().clone();
+    let ids = steno_core::parse_stroke(pack.layout.order(), stroke).expect("stroke parses");
+    let codes: Vec<&str> = ids
+        .iter()
+        .map(|id| dom_code(pack.layout.physical_keys_for(id)[0]))
+        .collect();
+    for code in &codes {
+        m.key(code, "", true, false);
+    }
+    for code in &codes {
+        m.key(code, "", false, false);
+    }
+}
+
+#[test]
+fn fingerspelled_letters_join_and_words_stay_spaced() {
+    let mut m = model("model-format", "Practice");
+    for stroke in ["KR", "A", "T", "THE"] {
+        chord(&mut m, stroke);
+    }
+    assert_eq!(m.output(), "cat the");
+    chord(&mut m, "*");
+    assert_eq!(m.output(), "cat");
+    m.undo();
+    assert_eq!(m.output(), "ca");
+}
+
+#[test]
+fn japanese_is_written_without_spaces() {
+    let mut m = model("model-format-ja", "Practice");
+    let ja = m
+        .packs
+        .iter()
+        .position(|p| p.code == "ja-beginner")
+        .expect("shipped pack");
+    m.set_pack(ja);
+    for stroke in ["KA", "TPHA", "-B"] {
+        chord(&mut m, stroke);
+    }
+    assert_eq!(m.output(), "かなん");
 }
 
 /// The DOM `KeyboardEvent.code` a backend reports for a layout key name.

@@ -60,7 +60,7 @@ pub mod stroke;
 pub use chord::ChordAccumulator;
 pub use dictionary::{Dictionary, Translation, Translator};
 pub use engine::{Engine, EngineOutput, KeyEvent};
-pub use format::{format, Formatter, Output};
+pub use format::{display, format, Formatter, Output};
 pub use layout::Layout;
 pub use lesson::{Curriculum, Drill, DrillOutcome, Lesson, LessonItem};
 pub use pack::{Pack, PackError};

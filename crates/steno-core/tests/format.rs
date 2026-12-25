@@ -1,4 +1,4 @@
-use steno_core::{format, Formatter, Output};
+use steno_core::{display, format, Formatter, Output};
 
 fn out(backspaces: usize, text: &str) -> Output {
     Output {
@@ -344,4 +344,103 @@ fn replay_invariant_holds_across_apply_and_undo() {
         replay(&mut buffer, &o);
         assert_eq!(buffer, f.text());
     }
+}
+
+#[test]
+fn undo_leaves_no_trace_of_what_was_undone() {
+    let pool = [
+        "word",
+        "straße",
+        "ŉ İx",
+        "日本",
+        "7",
+        "{&c}",
+        "{^ing}",
+        "{pre^}",
+        "{^ ^}",
+        "{^}",
+        "{}",
+        "{.}",
+        "{,}",
+        "{-|}",
+        "{>}",
+        "{<}",
+        "{*-|}",
+        "{*>}",
+        "{*<}",
+        "{*!}",
+        "{*?}",
+        "{*!}a{*<}",
+    ];
+    for spaces in [true, false] {
+        let mut f = Formatter::with_spaces(spaces);
+        let mut kept: Vec<&str> = Vec::new();
+        let mut seed: u32 = 1;
+        for _ in 0..400 {
+            // A fixed linear congruential sequence: varied, yet repeatable.
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let roll = (seed >> 16) as usize;
+            if roll % 5 < 2 {
+                f.undo();
+                kept.pop();
+            } else {
+                let t = pool[roll / 5 % pool.len()];
+                f.apply(t);
+                kept.push(t);
+            }
+
+            let mut fresh = Formatter::with_spaces(spaces);
+            for t in &kept {
+                fresh.apply(t);
+            }
+            assert_eq!(f.text(), fresh.text(), "{kept:?}");
+            // State is invisible in the text until something follows it.
+            let mut f = f.clone();
+            for probe in ["{*?}", "{*!}", "{&x}", "y"] {
+                assert_eq!(f.apply(probe), fresh.apply(probe), "{probe} on {kept:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn without_spaces_every_fragment_joins_the_text() {
+    let mut f = Formatter::with_spaces(false);
+    for t in ["か", "な", "{.}", "に"] {
+        f.apply(t);
+    }
+    assert_eq!(f.text(), "かな.に");
+}
+
+#[test]
+fn without_spaces_retro_split_has_nothing_to_add() {
+    let mut f = Formatter::with_spaces(false);
+    f.apply("か");
+    f.apply("な");
+    assert_eq!(f.apply("{*?}"), out(0, ""));
+    assert_eq!(f.text(), "かな");
+}
+
+#[test]
+fn a_continuing_formatter_spaces_its_first_word() {
+    let mut f = Formatter::new().continuing();
+    assert_eq!(f.apply("cat"), out(0, " cat"));
+    assert_eq!(f.apply("{^s}"), out(0, "s"));
+    assert_eq!(f.apply("{&a}"), out(0, " a"));
+    assert_eq!(f.apply("{&b}"), out(0, "b"));
+}
+
+#[test]
+fn a_continuing_formatter_without_spaces_adds_none() {
+    let mut f = Formatter::with_spaces(false).continuing();
+    assert_eq!(f.apply("か"), out(0, "か"));
+}
+
+#[test]
+fn display_renders_one_translation_alone() {
+    assert_eq!(display("cat"), "cat");
+    assert_eq!(display("{&c}"), "c");
+    assert_eq!(display("{^ing}"), "ing");
+    assert_eq!(display("{.}"), ".");
+    assert_eq!(display("{-|}"), "");
 }

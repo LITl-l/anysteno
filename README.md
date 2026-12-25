@@ -89,13 +89,15 @@ The `en-beginner` pack ships a small curated word list (`cat`, `the`, `world`,
 `stop`, …) plus **fingerspelling** for the whole alphabet, so you can always
 spell a letter. Letters with their own steno key are a single press (`S` → `s`);
 the rest use short Plover-style chords (`KR` → `c`, `PH` → `m`, `TPH` → `n`).
-It is intentionally small and intuitive — extend it via `user.json` or swap in a
+Letters are written as Plover glue (`{&c}`), so `KR`, `A`, `T` spell `cat` as
+one word. It is intentionally small and intuitive — extend it via `user.json` or swap in a
 full Plover dictionary by writing a pack.
 
 ### Default Japanese layout (beginner)
 
 Same finger positions, with a fifth vowel `I`, so consonant+vowel chords spell
-kana: `KA` → か, `SI` → し, `TPHA` → な, `-B` → ん.
+kana: `KA` → か, `SI` → し, `TPHA` → な, `-B` → ん. Japanese is written without
+spaces, so `KA`, `TPHA` writes かな.
 
 ## Install & run
 
@@ -155,7 +157,7 @@ Each pack is a folder:
 
 ```
 my-lang/
-  pack.toml     # code, name, lang, description, undo_stroke
+  pack.toml     # code, name, lang, description, undo_stroke, spaces
   layout.toml   # steno key order + physical->steno key map
   dict.json     # { "STROKE": "text", ... }
   user.json     # optional overrides (wins over dict.json)
@@ -172,11 +174,26 @@ silently ignored. To just add words, create `user.json` in an existing pack:
 Your new words are picked up by the lesson generator, the dictionary search and
 the keyboard view automatically — there is nothing else to update.
 
-A translation is typed exactly as written. Plover's formatting operators
-(`{^ing}` to attach a suffix, `{.}` for a full stop and a capital, `{&a}` to
-glue letters, and so on) are implemented and tested in `steno-core`, but the
-app does not apply them yet, so an entry such as `{^ing}` currently comes out
-with its braces.
+Translations use Plover's formatting operators: `{^ing}` attaches a suffix,
+`{.}` writes a full stop and capitalises the next word, `{&a}` glues letters
+into one word, `{-|}` capitalises the next word, `{*-|}` the previous one, and
+so on. Anything without braces is a plain word with a space before it. Lessons,
+the dictionary search and drill targets show the formatted text (`c`, not
+`{&c}`). Key presses (`{#…}`) and orthography rules are not supported.
+
+A single character without braces (`a`, `.`, `4`) depends on the file it is in.
+Where `{&…}` entries outnumber such characters, as in a Plover dictionary, it is
+a word like any other. Elsewhere it joins the text before it, which is how
+anysteno wrote it before it had these operators, so older packs keep working.
+`dict.json` and `user.json` are judged separately. To be independent of this,
+write `{&c}` for a letter to spell with and `a{}` for a one-letter word.
+
+Words are separated by spaces unless `pack.toml` says `spaces = false`, as the
+Japanese pack does.
+
+The official packs in your config folder are updated when anysteno changes them
+in a release, but only if you never edited those files; your own edits always
+stay. Put changes in `user.json` and you never have to think about this.
 
 ## Where the edges are
 
@@ -222,7 +239,7 @@ for the full design.
 ## Development
 
 ```sh
-nix-shell --run 'cargo test'      # 149 tests: 121 in steno-core, 28 in steno-app
+nix-shell --run 'cargo test'      # 164 tests: 133 in steno-core, 31 in steno-app
 nix-shell --run 'cargo clippy --all-targets'
 
 # The build without the key-suppressing backend is supported too, so it is

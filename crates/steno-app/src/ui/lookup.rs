@@ -96,7 +96,7 @@ pub fn page_view(store: Store) -> impl IntoElement {
 /// The chord for whatever is selected.
 fn chord_card(store: Store, t: &Theme, entry: Entry) -> View {
     let layout = store.peek(|m| m.pack().layout.clone());
-    let mut strokes = row().child(label(&entry.text, font::HEADING, t.text));
+    let mut strokes = row().child(label(&shown(&entry), font::HEADING, t.text));
     for stroke in &entry.strokes {
         strokes = strokes.child(keyboard::stroke_label(t, &layout, stroke));
     }
@@ -142,7 +142,7 @@ fn result_list(store: Store, t: &Theme, results: Vec<(Entry, bool)>) -> View {
         // Two columns with a fixed-width word column: padding the word with
         // spaces only lines up in a monospace font, which a bare system may
         // not resolve.
-        let word = mono(&entry.text, font::MONO, t.text).whitespace_nowrap();
+        let word = mono(&shown(&entry), font::MONO, t.text).whitespace_nowrap();
         let key = mono(&entry.key(), font::MONO, t.text).whitespace_nowrap();
         let mut item = view()
             .flex_row()
@@ -160,4 +160,13 @@ fn result_list(store: Store, t: &Theme, results: Vec<(Entry, bool)>) -> View {
         list = list.child(item);
     }
     v.child(scroll().flex_1().child(list))
+}
+
+/// An entry's text, or its raw translation when it renders nothing alone.
+fn shown(entry: &Entry) -> String {
+    if entry.text.is_empty() {
+        entry.translation.clone()
+    } else {
+        entry.text.clone()
+    }
 }

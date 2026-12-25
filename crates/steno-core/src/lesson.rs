@@ -198,14 +198,18 @@ impl Curriculum {
 ///
 /// Deduplicating by *text* matters: `en-beginner` spells "r" as both `R` and
 /// `-R`, and a drill can only check the text that came out, not which key made
-/// it. Offering both would set a target that cannot be marked wrong.
+/// it. Offering both would set a target that cannot be marked wrong. Outer
+/// whitespace is ignored for the same reason: a learner cannot see it, so a
+/// second word differing only there would be the first one asked again.
 fn candidates(pack: &Pack) -> Vec<Candidate> {
     let order = pack.layout.order();
     let index = ReverseIndex::build(&pack.dict);
 
     let mut out: Vec<Candidate> = index
         .best_entries()
-        .filter(|e| !e.text.is_empty())
+        // Nothing to see means nothing to ask for: `{-|}` renders as nothing and
+        // `{^ ^}` as a bare space, so the prompt would look blank.
+        .filter(|e| !e.text.trim().is_empty())
         .filter(|e| e.key() != pack.undo_stroke)
         .filter_map(|e| {
             // A stroke that doesn't parse can't be shown as a hint, and is a
@@ -233,6 +237,8 @@ fn candidates(pack: &Pack) -> Vec<Candidate> {
         };
         cost(a).cmp(&cost(b))
     });
+    let mut seen = HashSet::new();
+    out.retain(|c| seen.insert(c.text.trim().to_string()));
     out
 }
 
@@ -329,7 +335,9 @@ impl Drill {
     /// the drill is already finished and there is nothing to answer.
     pub fn submit(&mut self, text: &str) -> Option<DrillOutcome> {
         let target = self.current()?.text.clone();
-        if text.trim() == target {
+        // Targets are rendered text (see `ReverseIndex`), so the translation is
+        // rendered the same way before comparing: `{&c}` answers `c`.
+        if crate::format::display(text).trim() == target.trim() {
             self.at += 1;
             self.attempts = 0;
             Some(DrillOutcome::Correct)
@@ -568,6 +576,35 @@ mod tests {
         );
     }
 
+    /// The English layout with a dictionary of our own.
+    fn english_with(dict: &str) -> Pack {
+        let e = defaults::embedded("en-beginner").expect("english pack ships");
+        Pack::from_strs(e.pack_toml, e.layout_toml, dict, None).expect("pack parses")
+    }
+
+    fn taught(pack: &Pack) -> Vec<String> {
+        Curriculum::derive(pack)
+            .lessons()
+            .iter()
+            .flat_map(|l| &l.items)
+            .map(|i| i.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_translation_with_nothing_to_see_is_not_drilled() {
+        let pack = english_with(
+            r#"{"S-P": "{^ ^}", "R-R": "{^\n^}", "KPA": "{-|}", "KAT": "cat"}"#,
+        );
+        assert_eq!(taught(&pack), ["cat"]);
+    }
+
+    #[test]
+    fn words_that_differ_only_in_outer_whitespace_are_one_target() {
+        let pack = english_with(r#"{"KA": "ka", "KAT": "ka\t", "KAS": "{^ ka}"}"#);
+        assert_eq!(taught(&pack), ["ka"]);
+    }
+
     #[test]
     fn items_carry_the_strokes_that_produce_them() {
         let c = Curriculum::derive(&en());
@@ -626,6 +663,20 @@ mod tests {
     fn surrounding_whitespace_is_ignored() {
         let mut d = Drill::new(&lesson(&["cat"]));
         assert_eq!(d.submit(" cat"), Some(DrillOutcome::Correct));
+    }
+
+    #[test]
+    fn a_target_with_outer_whitespace_can_be_answered() {
+        for translation in ["ka\t", "{^ ka}", "{^ ^}"] {
+            let mut d = Drill::new(&lesson(&[&crate::format::display(translation)]));
+            assert_eq!(d.submit(translation), Some(DrillOutcome::Correct), "{translation:?}");
+        }
+    }
+
+    #[test]
+    fn a_formatted_translation_answers_its_rendered_target() {
+        let mut d = Drill::new(&lesson(&["c"]));
+        assert_eq!(d.submit("{&c}"), Some(DrillOutcome::Correct));
     }
 
     #[test]
