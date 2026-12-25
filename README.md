@@ -240,6 +240,10 @@ for the full design.
 
 ## Development
 
+[`just`](https://just.systems) names the everyday commands: `just` lists them, and
+`just check` is the one to run before pushing. The Nix shell includes it. With
+your own Rust toolchain, install `just` yourself; the recipes are the same.
+
 ```sh
 nix-shell --run 'cargo test'      # 262 tests: 161 in steno-core, 101 in steno-app
 nix-shell --run 'cargo clippy --all-targets'

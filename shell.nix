@@ -59,6 +59,8 @@ pkgs.mkShell {
     pkg-config
     # nsh's QuickJS host is generated with bindgen (libclang).
     rustPlatform.bindgenHook
+    # Runs the recipes in ./justfile.
+    just
     # CI workflow linter (termination check: ci.yml must lint clean).
     actionlint
   ];
