@@ -15,6 +15,8 @@ use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 use steno_core::{Curriculum, Pack};
 
+mod compat;
+
 use super::keyboard::{Board, KeyState};
 use crate::app::{boot, Model};
 use crate::state::{Paths, Settings};

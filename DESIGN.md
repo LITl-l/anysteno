@@ -163,7 +163,15 @@ marked wrong.
   typed.** The Practice page is the formatter's text; injection sends each step's
   backspaces and new text, so undo and retro operators (`{*-|}`) correct the
   other application the same way they correct the page.
-- **System-wide output always leads with a space.** Whether a word is the first
+- **A bare single character means what its file meant by it.** Packs from before
+  Plover formatting spell with bare characters; in a Plover dictionary a bare `a`
+  is a word. Files the user edited are never converted, so `pack.rs` decides at
+  load, per file: where `{&…}` entries outnumber bare characters they are words,
+  elsewhere they are read as joining. Counting glue rather than looking for any
+  operator means that adding `{^ing}` to an old `user.json` does not re-space its
+  letters. The cost is a Plover-style file with no glue, whose `a` joins; `a{}`
+  is a word in either kind.
+- **System-wide words always lead with a space.** Whether a word is the first
   one is answerable for anysteno's own buffer and unanswerable for someone
   else's document, so injection follows the usual steno space-before convention
   (a formatter started with `continuing()`) rather than guessing from local

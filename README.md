@@ -181,6 +181,13 @@ so on. Anything without braces is a plain word with a space before it. Lessons,
 the dictionary search and drill targets show the formatted text (`c`, not
 `{&c}`). Key presses (`{#…}`) and orthography rules are not supported.
 
+A single character without braces (`a`, `.`, `4`) depends on the file it is in.
+Where `{&…}` entries outnumber such characters, as in a Plover dictionary, it is
+a word like any other. Elsewhere it joins the text before it, which is how
+anysteno wrote it before it had these operators, so older packs keep working.
+`dict.json` and `user.json` are judged separately. To be independent of this,
+write `{&c}` for a letter to spell with and `a{}` for a one-letter word.
+
 Words are separated by spaces unless `pack.toml` says `spaces = false`, as the
 Japanese pack does.
 
