@@ -13,15 +13,16 @@
 //! change (`ui::Store`); key events and a capture poll timer are the only
 //! things that drive it besides button presses.
 
-use std::collections::HashSet;
+use std::sync::Arc;
 
 use steno_core::{
     Curriculum, Engine, Entry, Formatter, KeyEvent, Output, Pack, ReverseIndex, Translation,
 };
 
 use crate::platform::capture;
-use crate::platform::inject::Injector;
+use crate::platform::inject::{Injector, Partial};
 use crate::platform::keymap::{is_layout_name, is_space, nsh_key_name};
+use crate::platform::route::Captured;
 use crate::state::{load_packs, LoadedPacks, LoadedSettings, Mode, Paths, Screen, Settings};
 use crate::ui::learn::LearnState;
 use crate::ui::lookup::LookupState;
@@ -100,13 +101,16 @@ pub struct Model {
     pub index: ReverseIndex,
 
     capture: Option<capture::Capture>,
-    injector: Option<Injector>,
-    /// Keys the global capture has reported down and not yet up. It reports
-    /// auto-repeat as further presses, so only this tells the two apart.
-    captured_down: HashSet<String>,
+    /// The error says why nothing can be typed.
+    injector: Result<Injector, String>,
+    /// Practice was not the place that keys went to when `tick` last looked.
+    away: bool,
 
-    /// Renders what is written on the Practice screen with the pack's Plover
-    /// formatting, and remembers each step so undo removes exactly that.
+    /// The start of the Practice page, which undo does not reach any more: see
+    /// [`Model::cut_undo`].
+    written: String,
+    /// Renders the rest of the page with the pack's Plover formatting, and
+    /// remembers each step so undo removes exactly that.
     formatter: Formatter,
 
     pub walkthrough: WalkthroughState,
@@ -116,6 +120,10 @@ pub struct Model {
 
     pub font_status: String,
     pub status: String,
+    /// Why typing into the other application is in trouble. Apart from
+    /// `status`, which also carries file problems, so that neither hides the
+    /// other. Empty on every other screen.
+    pub typing_status: String,
     /// A text field has the keyboard: chording into a search box would make
     /// it unusable, so the engine leaves keys alone meanwhile.
     pub typing: bool,
@@ -174,8 +182,9 @@ impl Model {
             curriculum,
             index,
             capture: None,
-            injector: None,
-            captured_down: HashSet::new(),
+            injector: Err("typing has not been set up yet".to_string()),
+            away: true,
+            written: String::new(),
             formatter,
             walkthrough: WalkthroughState::default(),
             learn: LearnState::default(),
@@ -183,6 +192,7 @@ impl Model {
             lookup: LookupState::default(),
             font_status: crate::fonts::status(),
             status,
+            typing_status: String::new(),
             typing: false,
             window_size: None,
             saved_window,
@@ -195,6 +205,14 @@ impl Model {
     #[cfg(test)]
     pub fn with_capture(mut self, capture: capture::Capture) -> Self {
         self.capture = Some(capture);
+        self
+    }
+
+    /// Stands in for the injector, which would type into whatever has the
+    /// focus.
+    #[cfg(test)]
+    pub fn with_injector(mut self, injector: Injector) -> Self {
+        self.injector = Ok(injector);
         self
     }
 
@@ -220,7 +238,7 @@ impl Model {
 
     /// Everything written on the Practice screen.
     pub fn output(&self) -> String {
-        self.formatter.text().to_string()
+        self.written.clone() + self.formatter.text()
     }
 
     pub fn onboarding(&self) -> bool {
@@ -333,6 +351,7 @@ impl Model {
         // A drill from the previous language would be nonsense here.
         self.learn = LearnState::default();
         self.practice.clear();
+        self.written.clear();
         // Its strokes belong to the old pack, and mean something else (or
         // nothing) on the new pack's keyboard.
         self.lookup.selected = None;
@@ -390,22 +409,28 @@ impl Model {
         // report losing the focus as it unmounts.
         self.typing = false;
         if self.settings.screen != screen {
-            // A stroke still waiting for a longer entry was finished on this
-            // page, so its text stays here. In system-wide mode it is dropped
-            // instead: coming here took the focus from the document it was
-            // meant for, and typing it now would send it to anysteno itself.
-            if self.settings.screen == Screen::Practice && !self.system_wide() {
-                let mut events = Vec::new();
-                self.settle(&mut events);
-                self.dispatch(&events);
-            }
-            // The next screen may take no keys, and then never hears of the
-            // release that would end this chord.
-            self.engine.reset();
+            self.end_strokes();
             self.learn.abandon_word();
             self.settings.screen = screen;
             self.dirty = true;
         }
+    }
+
+    /// End what is being chorded, because the keys or the text are about to go
+    /// somewhere else.
+    fn end_strokes(&mut self) {
+        // A stroke still waiting for a longer entry was finished on this page,
+        // so its text stays here. In system-wide mode it is dropped instead:
+        // coming here took the focus from the document it was meant for, and
+        // typing it now would send it to anysteno itself.
+        if self.settings.screen == Screen::Practice && !self.system_wide() {
+            let mut events = Vec::new();
+            self.settle(&mut events);
+            self.dispatch(&events);
+        }
+        // Whatever takes the keys next, if anything does, never hears of the
+        // release that would end this chord.
+        self.engine.reset();
     }
 
     pub fn finish_onboarding(&mut self) {
@@ -417,13 +442,9 @@ impl Model {
 
     pub fn set_mode(&mut self, mode: Mode) {
         if self.settings.mode != mode {
+            self.end_strokes();
             self.settings.mode = mode;
-            // Where the first word goes decides whether it leads with a space,
-            // so an empty page starts over for the new destination. Text
-            // already written stays and simply continues.
-            if self.formatter.text().is_empty() {
-                self.formatter = new_formatter(self.engine.pack(), mode);
-            }
+            self.cut_undo();
             self.dirty = true;
         }
     }
@@ -475,6 +496,7 @@ impl Model {
     // --- practice actions -----------------------------------------------
 
     pub fn clear_output(&mut self) {
+        self.written.clear();
         self.formatter = new_formatter(self.engine.pack(), self.settings.mode);
         self.practice.clear();
     }
@@ -497,31 +519,70 @@ impl Model {
     /// Render one translation onto the Practice page and, in system-wide
     /// mode, make the focused application match.
     fn emit(&mut self, translation: &str) {
-        let delta = self.formatter.apply(translation);
-        self.type_delta(&delta);
+        let before = self.formatter.text().to_string();
+        let edit = self.formatter.apply(translation);
+        let Err(partial) = self.type_edit(&edit) else {
+            return;
+        };
+        if partial.sent == 0 {
+            // As if it had not been chorded, and undo still reaches what was
+            // typed before.
+            self.formatter.undo();
+        } else {
+            self.cut_undo_at(&partial.result(&before, &edit));
+        }
+        self.typing_status = partial.reason;
     }
 
     pub fn undo(&mut self) {
-        let delta = self.formatter.undo();
-        self.type_delta(&delta);
+        let before = self.formatter.text().to_string();
+        let edit = self.formatter.undo();
+        if let Err(partial) = self.type_edit(&edit) {
+            self.cut_undo_at(&partial.result(&before, &edit));
+            self.typing_status = partial.reason;
+        }
     }
 
     /// Send a formatter edit to the focused application: backspaces first,
     /// then text. A retro operator such as `{*-|}` can rewrite a word that
     /// is already there, which arrives here as backspaces plus the new word.
-    fn type_delta(&mut self, delta: &Output) {
+    fn type_edit(&mut self, edit: &Output) -> Result<(), Partial> {
         if self.settings.mode != Mode::SystemWide {
-            return;
+            return Ok(());
         }
-        let Some(injector) = self.injector.as_mut() else {
-            return;
-        };
-        let mut result = injector.backspace(delta.backspaces);
-        if result.is_ok() && !delta.text.is_empty() {
-            result = injector.text(&delta.text);
+        match &mut self.injector {
+            Ok(injector) => injector.send(edit),
+            Err(reason) => Err(Partial {
+                sent: 0,
+                reason: reason.clone(),
+            }),
         }
-        if let Err(e) = result {
-            self.status = e.to_string();
+    }
+
+    /// Put the page so far out of reach of undo and of the operators that
+    /// rewrite the previous word.
+    ///
+    /// Both work by sending backspaces, which delete whatever is in front of
+    /// the cursor. As soon as anything but anysteno may have moved the cursor,
+    /// changed the text or switched the window, that can be the user's own.
+    fn cut_undo(&mut self) {
+        let text = self.formatter.text().to_string();
+        self.cut_undo_at(&text);
+    }
+
+    /// [`cut_undo`](Model::cut_undo), where `text` is what the application
+    /// really has of what the formatter wrote.
+    fn cut_undo_at(&mut self, text: &str) {
+        self.written.push_str(text);
+        let mut fresh = new_formatter(self.engine.pack(), self.settings.mode);
+        if !self.written.is_empty() {
+            fresh = fresh.continuing();
+        }
+        // A full stop, Return and the next sentence belong together.
+        let mut old = std::mem::replace(&mut self.formatter, fresh);
+        old.apply("xx");
+        if old.text().ends_with("Xx") {
+            self.formatter.apply("{-|}");
         }
     }
 
@@ -607,45 +668,56 @@ impl Model {
     /// changed that the screen shows.
     pub fn tick(&mut self) -> bool {
         if !self.system_wide() {
+            self.away = true;
+            let changed = !std::mem::take(&mut self.typing_status).is_empty();
             // Not capturing globally: stop consuming keys immediately, then
             // drain anything the thread queued so the channel can't grow
             // without bound.
             self.sync_suppression(false);
-            let batch = self.drain_capture();
-            self.captured(batch);
-            return false;
+            if let Some(c) = &self.capture {
+                while c.events.try_recv().is_ok() {
+                    c.gate.done();
+                }
+            }
+            return changed;
         }
 
         let mut changed = false;
         if self.capture.is_none() {
-            self.capture = Some(capture::spawn());
-            match Injector::new() {
-                Ok(injector) => self.injector = Some(injector),
-                Err(e) => self.status = e.to_string(),
+            let capture = capture::spawn();
+            let injector = Injector::new(Arc::clone(&capture.gate));
+            self.capture = Some(capture);
+            self.injector = injector.map_err(|e| e.to_string());
+            if let Err(reason) = &self.injector {
+                self.typing_status = reason.clone();
             }
             changed = true;
+        }
+        if std::mem::take(&mut self.away) {
+            self.cut_undo();
         }
         // A backend can fail at any time, so its status is read on every poll
         // rather than settled once at start-up.
         let before = self.suppression_status();
         if let Some(c) = self.capture.as_mut() {
             c.poll();
+            // Only news: repeated on every poll it would hide any other
+            // message, such as why a word could not be typed.
             let message = match c.status() {
-                capture::Status::NotStarted | capture::Status::Suppressing => None,
+                same if same == before => None,
+                capture::Status::NotStarted
+                | capture::Status::KeysHeld
+                | capture::Status::Suppressing => None,
                 capture::Status::Observing(reason) => {
                     Some(format!("keys are not suppressed: {reason}"))
                 }
-                // The status bar outlives this mode, and in-app chording still
-                // works, so this names the global capture.
+                // In-app chording still works, so this names the global capture.
                 capture::Status::Unavailable(reason) => {
                     Some(format!("global capture is not running: {reason}"))
                 }
             };
             if let Some(message) = message {
-                if self.status != message {
-                    self.status = message;
-                    changed = true;
-                }
+                self.typing_status = message;
             }
         }
         changed |= self.suppression_status() != before;
@@ -653,40 +725,38 @@ impl Model {
         // the user leaves this mode, every key goes back to the OS.
         self.sync_suppression(true);
 
-        let batch = self.drain_capture();
-        self.captured(batch) || changed
-    }
-
-    fn drain_capture(&self) -> Vec<KeyEvent> {
-        self.capture
-            .as_ref()
-            .map(|c| c.events.try_iter().collect())
-            .unwrap_or_default()
-    }
-
-    /// Keys from the global capture, in order. Returns whether anything
-    /// changed that the screen shows.
-    pub(crate) fn captured(&mut self, mut batch: Vec<KeyEvent>) -> bool {
-        // Kept up on every screen, or a key held while Practice was left and
-        // reopened would start a chord with its next repeat.
-        batch.retain(|ev| {
-            if ev.pressed {
-                self.captured_down.insert(ev.physical.clone())
-            } else {
-                self.captured_down.remove(&ev.physical);
-                true
+        // Only what is waiting now: keys that arrive while this types wait for
+        // the next poll, or a fast writer would keep the window from drawing.
+        let waiting = self.capture.as_ref().map_or(0, |c| c.events.len());
+        for _ in 0..waiting {
+            let Some(event) = self.capture.as_ref().and_then(|c| c.events.try_recv().ok()) else {
+                break;
+            };
+            self.captured(event);
+            // Only now, with its text typed: a key press the user made after
+            // this one may be waiting for it.
+            if let Some(c) = &self.capture {
+                c.gate.done();
             }
-        });
-        if batch.is_empty() || !self.system_wide() {
-            return false;
+            changed = true;
         }
+        changed
+    }
+
+    /// Act on one event of the global capture.
+    fn captured(&mut self, event: Captured) {
+        let key = match event {
+            Captured::Down(key) => KeyEvent::down(key),
+            Captured::Up(key) => KeyEvent::up(key),
+            Captured::Voided => {
+                self.engine.abandon_chord();
+                return self.cut_undo();
+            }
+            Captured::Passed => return self.cut_undo(),
+        };
         let mut events = Vec::new();
-        for ev in batch {
-            let out = self.engine.on_key(&ev);
-            collect(out, &mut events);
-        }
+        collect(self.engine.on_key(&key), &mut events);
         self.dispatch(&events);
-        true
     }
 
     /// Feed the active screen.

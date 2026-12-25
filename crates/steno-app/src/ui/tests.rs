@@ -7,22 +7,27 @@
 //! (the app then reads the printed key). Multi-key chords and held-key
 //! highlighting are covered against the model below.
 
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver};
 use nsh_core::element::Root;
 use nsh_core::platform::{Idiom, Os};
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
-use steno_core::{Curriculum, KeyEvent, Pack};
+use rdev::{EventType, Key};
+use steno_core::{Curriculum, Pack};
 
 mod compat;
 
 use super::keyboard::{Board, KeyState};
 use crate::app::{boot, Model};
-use crate::platform::capture::{Capture, Status};
-use crate::state::{Paths, Screen, Settings};
+use crate::platform::capture::{Capture, Status, Tap};
+use crate::platform::inject::{Injector, Press};
+use crate::state::{Mode, Paths, Screen, Settings};
 use crate::ui::theme::ThemeMode;
 
 // --- harness -------------------------------------------------------------------
@@ -622,7 +627,7 @@ fn typing_in_a_field_never_chords() {
 // Always on a fake capture: a real one would take the keyboard of whoever runs
 // the tests.
 
-fn refused_observer(_: Sender<steno_core::KeyEvent>) -> Receiver<String> {
+fn refused_observer(_: Tap) -> Receiver<String> {
     let (report, failure) = unbounded();
     report.send("no display".to_string()).unwrap();
     failure
@@ -633,26 +638,38 @@ fn system_wide() -> String {
     returning("Practice").replace("InApp", "SystemWide")
 }
 
-/// Hands the fake capture to the component, whose props must be comparable.
-static CAPTURE: std::sync::Mutex<Option<Capture>> = std::sync::Mutex::new(None);
+/// Hands the fake captures to the component, whose props must be comparable, by
+/// profile directory.
+static CAPTURES: std::sync::Mutex<Vec<(String, Capture)>> = std::sync::Mutex::new(Vec::new());
 
 #[component]
 fn AppOnFakeCapture(props: super::AppProps) -> impl IntoElement {
-    let paths = Paths::at(props.config_dir.get().into());
-    let capture = CAPTURE.lock().unwrap().take().expect("the test left a capture");
-    super::window(Model::new(boot(paths)).with_capture(capture))
+    let dir = props.config_dir.get();
+    let mut captures = CAPTURES.lock().unwrap();
+    let mine = captures.iter().position(|(d, _)| *d == dir);
+    let (_, capture) = captures.swap_remove(mine.expect("the test left a capture"));
+    super::window(Model::new(boot(Paths::at(dir.into()))).with_capture(capture))
+}
+
+/// The app in system-wide mode on a fake capture.
+fn start_on(capture: Capture, name: &str) -> Headless {
+    start_with(capture, name, &system_wide())
+}
+
+fn start_with(capture: Capture, name: &str, settings: &str) -> Headless {
+    let dir = profile(name, Some(settings));
+    let config_dir = dir.to_string_lossy().into_owned();
+    CAPTURES.lock().unwrap().push((config_dir.clone(), capture));
+    let root = crate::fonts::register(Root::new::<AppOnFakeCapture>(move || super::AppProps {
+        config_dir: Prop::new(config_dir.clone()),
+    }));
+    start_root(root, 980.0, 760.0)
 }
 
 #[test]
 fn a_capture_that_dies_while_in_use_is_reported_on_screen() {
-    let dir = profile("capture-dies", Some(&system_wide()));
     let (capture, grab) = Capture::fake(refused_observer);
-    *CAPTURE.lock().unwrap() = Some(capture);
-    let config_dir = dir.to_string_lossy().into_owned();
-    let root = crate::fonts::register(Root::new::<AppOnFakeCapture>(move || super::AppProps {
-        config_dir: Prop::new(config_dir.clone()),
-    }));
-    let mut app = start_root(root, 980.0, 760.0);
+    let mut app = start_on(capture, "capture-dies");
     app.wait_for("Raw keys are held back — the other app sees only the translation.")
         .unwrap();
 
@@ -721,48 +738,64 @@ fn a_key_still_down_on_return_writes_nothing() {
 /// pressed anew each time it repeats.
 #[test]
 fn a_captured_key_still_down_on_return_writes_nothing() {
-    let dir = profile("model-captured-return", Some(&system_wide()));
-    let mut m = Model::new(boot(Paths::at(dir)));
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    assert_eq!(m.held(), ["A"]);
-    m.navigate(Screen::Settings);
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    m.navigate(Screen::Practice);
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    assert!(m.held().is_empty());
-    m.captured(vec![KeyEvent::up("KeyC")]);
-    assert_eq!((m.output().as_str(), m.practice.feed.len()), ("", 0));
+    let mut desk = Desk::new("model-captured-return", "", &system_wide());
+    desk.play(&[('+', Key::KeyC)]);
+    assert_eq!(desk.model.held(), ["A"]);
+    for screen in [Screen::Settings, Screen::Practice] {
+        desk.model.navigate(screen);
+        desk.play(&[('+', Key::KeyC)]);
+        desk.play(&[('+', Key::KeyC)]);
+        assert!(desk.model.held().is_empty(), "on {screen:?}");
+    }
+    desk.play(&[('-', Key::KeyC)]);
+    assert_eq!((desk.document.text().as_str(), desk.model.practice.feed.len()), ("", 0));
 
     // Let go, it chords again.
-    m.captured(vec![KeyEvent::down("KeyC"), KeyEvent::up("KeyC")]);
-    assert_eq!(m.practice.feed.len(), 1);
+    desk.chord(&[Key::KeyC]);
+    assert_eq!(desk.model.practice.feed.len(), 1);
+}
+
+/// The other way round: a key that went down on another screen belongs to the
+/// application until it comes up.
+#[test]
+fn a_captured_key_that_went_down_elsewhere_is_no_part_of_a_chord() {
+    let mut desk = Desk::new("model-captured-before", "", &system_wide());
+    desk.model.navigate(Screen::Settings);
+    desk.play(&[]);
+    desk.play(&[('+', Key::KeyC)]);
+    desk.model.navigate(Screen::Practice);
+    desk.play(&[]);
+    desk.play(&[('+', Key::KeyC)]);
+    assert!(desk.model.held().is_empty());
+    desk.play(&[('-', Key::KeyC)]);
+    assert!(desk.model.practice.feed.is_empty());
 }
 
 #[test]
 fn a_captured_key_let_go_on_another_screen_chords_again() {
-    let dir = profile("model-captured-left", Some(&system_wide()));
-    let mut m = Model::new(boot(Paths::at(dir)));
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    m.navigate(Screen::Dictionary);
-    assert!(m.held().is_empty());
-    m.captured(vec![KeyEvent::up("KeyC")]);
-    m.navigate(Screen::Practice);
-    m.captured(vec![KeyEvent::down("KeyC"), KeyEvent::up("KeyC")]);
-    assert_eq!(m.practice.feed.len(), 1);
+    let mut desk = Desk::new("model-captured-left", "", &system_wide());
+    desk.play(&[('+', Key::KeyC)]);
+    desk.model.navigate(Screen::Dictionary);
+    assert!(desk.model.held().is_empty());
+    desk.play(&[('-', Key::KeyC)]);
+    desk.model.navigate(Screen::Practice);
+    desk.play(&[]);
+    desk.chord(&[Key::KeyC]);
+    assert_eq!(desk.model.practice.feed.len(), 1);
 }
 
 #[test]
 fn switching_translation_off_and_on_drops_the_key_that_was_down() {
-    let dir = profile("model-toggle", Some(&system_wide()));
-    let mut m = Model::new(boot(Paths::at(dir)));
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    m.set_enabled(false);
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    m.set_enabled(true);
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    assert!(m.held().is_empty());
-    m.captured(vec![KeyEvent::up("KeyC")]);
-    assert_eq!((m.output().as_str(), m.practice.feed.len()), ("", 0));
+    let mut desk = Desk::new("model-toggle", "", &system_wide());
+    desk.play(&[('+', Key::KeyC)]);
+    for on in [false, true] {
+        desk.model.set_enabled(on);
+        desk.play(&[]);
+        desk.play(&[('+', Key::KeyC)]);
+        assert!(desk.model.held().is_empty(), "with translation {on}");
+    }
+    desk.play(&[('-', Key::KeyC)]);
+    assert_eq!((desk.document.text().as_str(), desk.model.practice.feed.len()), ("", 0));
 }
 
 #[test]
@@ -996,4 +1029,338 @@ fn chords_still_arrive_after_any_button() {
         app.wait_for(&format!("text:{strokes}"))
             .unwrap_or_else(|e| panic!("after {button}: {e}"));
     }
+}
+
+// --- typing into another application ----------------------------------------------
+
+/// The other application, reduced to a document with the cursor at its end.
+#[derive(Clone)]
+struct Document {
+    text: Rc<RefCell<String>>,
+    /// How many more key presses get through before typing fails.
+    presses_left: Rc<Cell<usize>>,
+}
+
+impl Document {
+    fn text(&self) -> String {
+        self.text.borrow().clone()
+    }
+
+    fn press(&self, press: Press) -> anyhow::Result<()> {
+        let left = self.presses_left.get();
+        anyhow::ensure!(left > 0, "injection failed");
+        self.presses_left.set(left - 1);
+        let mut text = self.text.borrow_mut();
+        match press {
+            Press::Char(c) => text.push(c),
+            Press::Return => text.push('\n'),
+            Press::Tab => text.push('\t'),
+            Press::Backspace => {
+                text.pop();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A model that types into a [`Document`], and the hands that chord it.
+struct Desk {
+    model: Model,
+    document: Document,
+    hands: Box<dyn FnMut(EventType) -> bool>,
+}
+
+impl Desk {
+    fn new(name: &str, document: &str, settings: &str) -> Self {
+        let dir = profile(name, Some(settings));
+        let (capture, grab) = Capture::fake(refused_observer);
+        // A dropped sender would say that the grab has ended.
+        std::mem::forget(grab);
+        let other = Document {
+            text: Rc::new(RefCell::new(document.to_string())),
+            presses_left: Rc::new(Cell::new(usize::MAX)),
+        };
+        let keys = {
+            let other = other.clone();
+            Box::new(move |press| other.press(press))
+        };
+        let injector = Injector::with_keys(keys, Arc::clone(&capture.gate));
+        let hands = Box::new(capture.hands());
+        let mut model = Model::new(boot(Paths::at(dir)))
+            .with_capture(capture)
+            .with_injector(injector);
+        model.tick();
+        Desk {
+            model,
+            document: other,
+            hands,
+        }
+    }
+
+    /// Play `+KeyS` / `-KeyS` events, and let the app act on them.
+    fn play(&mut self, events: &[(char, Key)]) {
+        for (way, key) in events {
+            (self.hands)(match way {
+                '+' => EventType::KeyPress(*key),
+                _ => EventType::KeyRelease(*key),
+            });
+        }
+        self.model.tick();
+    }
+
+    fn chord(&mut self, keys: &[Key]) {
+        let down = keys.iter().map(|k| ('+', *k));
+        let up = keys.iter().map(|k| ('-', *k));
+        self.play(&down.chain(up).collect::<Vec<_>>());
+    }
+}
+
+const HAT: [Key; 3] = [Key::KeyR, Key::KeyC, Key::KeyP];
+const UNDO: [Key; 1] = [Key::KeyT];
+const KAT: [Key; 3] = [Key::KeyS, Key::KeyC, Key::KeyP];
+
+#[test]
+fn a_shortcut_on_chord_keys_types_nothing_and_the_next_word_is_whole() {
+    let mut desk = Desk::new("desk-shortcut", "one two three", &system_wide());
+    desk.play(&[
+        ('+', Key::ControlLeft),
+        ('+', Key::KeyC),
+        ('-', Key::KeyC),
+        ('-', Key::ControlLeft),
+    ]);
+    assert_eq!(desk.document.text(), "one two three");
+    assert!(desk.model.practice.feed.is_empty(), "no stroke");
+    desk.chord(&KAT);
+    assert_eq!(desk.document.text(), "one two three cat");
+}
+
+#[test]
+fn a_modifier_in_the_middle_of_a_chord_leaves_no_key_held() {
+    let mut desk = Desk::new("desk-mid-chord", "", &system_wide());
+    desk.play(&[('+', Key::KeyS), ('+', Key::KeyC), ('+', Key::ShiftRight)]);
+    assert!(desk.model.held().is_empty());
+    desk.play(&[('-', Key::KeyS), ('-', Key::KeyC), ('-', Key::ShiftRight)]);
+    assert_eq!(desk.document.text(), "");
+    desk.chord(&KAT);
+    assert_eq!(desk.document.text(), " cat");
+}
+
+#[test]
+fn undo_after_switching_to_other_apps_leaves_their_text_alone() {
+    let mut desk = Desk::new("desk-switch", "my own document", &returning("Practice"));
+    chord(&mut desk.model, "KAT");
+    chord(&mut desk.model, "HAT");
+    assert_eq!(desk.model.output(), "cat hat");
+
+    desk.model.set_mode(Mode::SystemWide);
+    desk.model.tick();
+    desk.chord(&UNDO);
+    desk.chord(&UNDO);
+    assert_eq!(desk.document.text(), "my own document");
+    assert_eq!(desk.model.output(), "cat hat", "the page keeps what undo cannot reach");
+
+    desk.chord(&KAT);
+    assert_eq!(desk.document.text(), "my own document cat");
+    desk.chord(&UNDO);
+    desk.chord(&UNDO);
+    assert_eq!(desk.document.text(), "my own document");
+}
+
+#[test]
+fn the_first_letter_after_switching_to_other_apps_leads_with_a_space() {
+    let mut desk = Desk::new("desk-switch-letter", "doc", &returning("Practice"));
+    chord(&mut desk.model, "KR");
+    desk.model.set_mode(Mode::SystemWide);
+    desk.model.tick();
+    desk.chord(&[Key::KeyW]); // T
+    assert_eq!(desk.document.text(), "doc t");
+}
+
+#[test]
+fn undo_back_on_the_page_does_not_take_back_words_typed_elsewhere() {
+    let mut desk = Desk::new("desk-switch-back", "", &system_wide());
+    desk.chord(&KAT);
+    desk.model.set_mode(Mode::InApp);
+    desk.model.undo();
+    assert_eq!((desk.model.output().as_str(), desk.document.text().as_str()), (" cat", " cat"));
+}
+
+#[test]
+fn undo_stops_at_anything_the_user_did_in_the_other_application() {
+    let acts: [&[EventType]; 3] = [
+        &[EventType::ButtonPress(rdev::Button::Left)],
+        &[EventType::KeyPress(Key::Return), EventType::KeyRelease(Key::Return)],
+        &[EventType::KeyPress(Key::ControlLeft), EventType::KeyRelease(Key::ControlLeft)],
+    ];
+    for act in acts {
+        let mut desk = Desk::new("desk-act", "", &system_wide());
+        desk.chord(&KAT);
+        for event in act {
+            assert!(!(desk.hands)(*event), "{event:?} reaches the application");
+        }
+        // Whatever it was, the cursor is now behind other text.
+        *desk.document.text.borrow_mut() = "my own document".to_string();
+        desk.chord(&UNDO);
+        assert_eq!(desk.document.text(), "my own document", "after {act:?}");
+        desk.chord(&HAT);
+        desk.chord(&UNDO);
+        assert_eq!(desk.document.text(), "my own document", "after {act:?}");
+    }
+}
+
+#[test]
+fn undo_stops_at_a_visit_to_another_screen() {
+    let mut desk = Desk::new("desk-screen", "", &system_wide());
+    desk.chord(&KAT);
+    desk.model.navigate(Screen::Settings);
+    desk.model.tick();
+    desk.model.navigate(Screen::Practice);
+    desk.model.tick();
+    desk.chord(&UNDO);
+    assert_eq!(desk.document.text(), " cat");
+}
+
+#[test]
+fn a_sentence_after_return_still_starts_with_a_capital() {
+    let mut desk = Desk::new("desk-sentence", "", &system_wide());
+    let user = desk.model.paths.packs_dir.join("en-beginner/user.json");
+    std::fs::write(user, r#"{"KAT": "cat{.}"}"#).unwrap();
+    desk.model.reload_packs();
+    desk.model.tick();
+    desk.chord(&KAT);
+    desk.chord(&[Key::Return]);
+    desk.chord(&HAT);
+    assert_eq!(desk.document.text(), " cat. Hat");
+}
+
+#[test]
+fn a_word_that_could_not_be_typed_is_not_on_the_page_and_not_undone() {
+    let mut desk = Desk::new("desk-refused", "abc", &system_wide());
+    desk.chord(&KAT);
+    desk.document.presses_left.set(0);
+    desk.chord(&HAT);
+    assert_eq!(desk.model.output(), " cat");
+    assert_eq!(desk.model.typing_status, "injection failed");
+
+    desk.document.presses_left.set(usize::MAX);
+    desk.chord(&UNDO);
+    assert_eq!(desk.document.text(), "abc", "undo takes back the word before");
+    desk.chord(&UNDO);
+    assert_eq!(desk.document.text(), "abc");
+}
+
+#[test]
+fn a_word_typed_in_part_is_shown_in_part_and_undo_stays_away() {
+    let mut desk = Desk::new("desk-partial", "abc", &system_wide());
+    desk.document.presses_left.set(3);
+    desk.chord(&KAT);
+    assert_eq!((desk.model.output().as_str(), desk.document.text().as_str()), (" ca", "abc ca"));
+    desk.document.presses_left.set(usize::MAX);
+    desk.chord(&UNDO);
+    assert_eq!(desk.document.text(), "abc ca");
+}
+
+#[test]
+fn an_undo_that_stops_half_way_leaves_page_and_application_alike() {
+    let mut desk = Desk::new("desk-partial-undo", "", &system_wide());
+    desk.chord(&KAT);
+    desk.document.presses_left.set(2);
+    desk.chord(&UNDO);
+    assert_eq!((desk.model.output().as_str(), desk.document.text().as_str()), (" c", " c"));
+}
+
+#[test]
+fn a_capture_problem_does_not_hide_why_a_word_was_not_typed() {
+    let dir = profile("model-status", Some(&system_wide()));
+    let (capture, grab) = Capture::fake(refused_observer);
+    let mut m = Model::new(boot(Paths::at(dir))).with_capture(capture);
+    drop(grab);
+    m.tick();
+    m.tick();
+    assert!(m.typing_status.contains("global capture is not running"), "{}", m.typing_status);
+    m.typing_status = "injection failed".to_string();
+    m.tick();
+    assert_eq!(m.typing_status, "injection failed");
+}
+
+#[test]
+fn a_file_problem_and_a_typing_problem_are_both_on_screen() {
+    let settings = system_wide().replace("en-beginner", "gone");
+    let (capture, grab) = Capture::fake(refused_observer);
+    let mut app = start_with(capture, "both-problems", &settings);
+    grab.send("device lost".to_string()).unwrap();
+    app.wait_for("global capture is not running: device lost — and watching keys failed too: no display")
+        .unwrap();
+    let texts = app.screen().texts();
+    assert!(texts.iter().any(|t| t.starts_with("The language you chose, “gone”")), "{texts:?}");
+
+    // Of no use where nothing is typed into other applications.
+    app.press("text:Learn").unwrap();
+    app.wait_for_gone(
+        "text:global capture is not running: device lost — and watching keys failed too: no display",
+        SETTLE,
+    )
+    .unwrap();
+    assert!(app.screen().texts().iter().any(|t| t.starts_with("The language you chose, “gone”")));
+}
+
+/// A stroke that was finished before the switch belongs where it was chorded.
+#[test]
+fn a_stroke_still_waiting_does_not_follow_into_the_other_application() {
+    let mut desk = Desk::new("desk-waiting", "my own document", &returning("Practice"));
+    user_dictionary(desk.model.paths.packs_dir.parent().unwrap(), r#"{"KAT/-S": "cats"}"#);
+    desk.model.reload_packs();
+    chord(&mut desk.model, "KAT");
+    assert_eq!(desk.model.pending(), ["KAT"]);
+    desk.model.set_mode(Mode::SystemWide);
+    assert_eq!(desk.model.output(), "cat");
+    desk.model.tick();
+    desk.chord(&HAT);
+    assert_eq!(desk.document.text(), "my own document hat");
+
+    // Going back, it was meant for the document that has lost the focus.
+    desk.chord(&KAT);
+    desk.model.set_mode(Mode::InApp);
+    assert!(desk.model.pending().is_empty());
+    assert_eq!(desk.document.text(), "my own document hat");
+}
+
+#[test]
+fn undo_is_a_button_only_where_a_click_does_not_take_the_focus() {
+    let mut app = start(&profile("undo-here", Some(&returning("Practice"))));
+    app.wait_for("recent strokes").unwrap();
+    assert_eq!(count(&app, "text:Undo"), 1);
+
+    let (capture, grab) = Capture::fake(refused_observer);
+    std::mem::forget(grab);
+    let mut app = start_on(capture, "undo-elsewhere");
+    app.wait_for("undo with *").unwrap();
+    assert_eq!(count(&app, "text:Undo"), 0);
+}
+
+/// The longest messages this mode has, a file problem on top, and the smallest
+/// window.
+#[test]
+fn practice_for_other_apps_fits_the_smallest_window() {
+    let (capture, grab) = Capture::fake(|_| {
+        let (report, failure) = unbounded();
+        std::mem::forget(report);
+        failure
+    });
+    let mut app = start_with(capture, "small-elsewhere", &system_wide().replace("en-beginner", "gone"));
+    // The window opens at its own default size.
+    app.set_viewport(size(px(720.0), px(560.0))).unwrap();
+    let reason = "it stopped and could not be started again: no permission to read /dev/input — \
+                  add your user to the `input` group and log back in";
+    grab.send(reason.to_string()).unwrap();
+    let news = format!("keys are not suppressed: {reason}");
+    app.wait_for(&news).unwrap();
+    let bottom = |b: Bounds<Points>| b.origin.y.0 + b.size.height.0;
+    let status_bar = bounds(&app, &format!("text:{news}"));
+    assert!(bottom(status_bar) <= 560.0, "{status_bar:?}");
+    for part in ["id:page", "id:keyboard", "text:recent strokes"] {
+        let b = bounds(&app, part);
+        assert!(bottom(b) <= status_bar.origin.y.0, "{part} is at {b:?}, the bar at {status_bar:?}");
+    }
+    assert!(bounds(&app, "id:page").size.height.0 >= 20.0, "room for a line of text");
 }

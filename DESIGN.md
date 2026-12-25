@@ -26,7 +26,7 @@ is identical on every OS.
 └──────────────────────────────────────────────────────────┘
 ```
 
-Only `capture` and `inject` touch the OS keyboard; only `app` touches the
+Only `capture`, `devices` and `inject` touch the OS keyboard; only `app` touches the
 screen. `steno-core` depends on nothing but `serde`.
 
 ## Core modules
@@ -156,12 +156,40 @@ marked wrong.
   function keys — always passes through, so a capture cannot trap the user; and
   a poisoned lock resolves to "pass the key on", because letting a keystroke
   through is an annoyance while swallowing one is not.
+- **A key pressed under a modifier belongs to the other application.** Taking it
+  would eat shortcuts, and the chord it completes would be typed as shortcuts
+  too. A modifier that joins a chord voids it. Shift counts as a modifier,
+  because the application capitalises what is typed while it is held, so the
+  page and the application would disagree; Plover passes it on as well.
+  `route::Router` decides this per key press and lets every key-up follow its
+  key-down, since an application that sees only one of them has a stuck key.
+- **Typing and the user's own key presses take turns.** They happen on different
+  threads. A `Gate` between them holds a key press back until the text chorded
+  before it has been typed (on Linux, for at most a second), so Ctrl+A selects
+  the whole word and not half of it. No key is typed while a modifier is down.
+  Text caught by a modifier anyway is dropped, not typed later: by then the
+  shortcut may have selected something it would replace. Windows and macOS
+  cannot wait, because the hook would block the very typing it waits for or be
+  switched off for being slow, so there a fast shortcut can cost a word.
 - **Grab is confirmed by the absence of failure, and only until it fails.** There
   is no success signal, so the status stays `NotStarted` until a grace period
   passes with no error, and only then becomes `Suppressing`. Grab can still fail
   after that, or end without an error, so the capture is polled for as long as
   the user is in system-wide mode; a capture thread that has ended counts as a
   failure whether or not it gave a reason.
+- **A grab that worked is started again when it ends.** rdev 0.5.3 opens every
+  device that is plugged in at once, before udev has made it readable, and ends
+  the grab over the error; stopping and continuing the process ends it as well.
+  One thread runs every attempt, so two grabs never compete, and the attempts
+  are few, with growing pauses, before anysteno falls back to observing and says
+  so. A grab refused at the start is not retried: that is a missing permission.
+  Keys pressed during the pause, about half a second, reach the other
+  application as they are.
+- **Capture starts with no key down.** On Linux a grab takes the keyboard away
+  from the display server, which then never hears that a held key was let go and
+  repeats it for ever. The kernel is asked which keys are down, and the grab
+  waits for none. A key pressed in the instant between is let go through the X
+  server's test keyboard when it comes up.
 - **Extensibility via files, not plugins.** A language is a folder; adding one
   never recompiles the binary. This satisfies "extend itself" and "user
   customizable dictionary" with one mechanism.
@@ -171,7 +199,19 @@ marked wrong.
 - **Output goes through the formatter, and the formatter's edits are what get
   typed.** The Practice page is the formatter's text; injection sends each step's
   backspaces and new text, so undo and retro operators (`{*-|}`) correct the
-  other application the same way they correct the page.
+  other application the same way they correct the page. An edit that fails is
+  taken off the page again, or cut to the part that was sent, so the two stay
+  alike.
+- **Undo ends where anysteno's own text does.** Undo and retro operators are
+  backspaces, and those delete whatever is in front of the cursor. So the page
+  is cut (`Model::cut_undo`) whenever something else may have changed what that
+  is: a mode or screen change, a click, or any key that went to the other
+  application, including every chord key while only observing. The text before
+  the cut stays on the page, out of reach; only a pending capital survives, so
+  that a full stop, Return and the next sentence still work. A touchpad tap, a
+  touchscreen, a window that takes the focus by itself, and a key rdev has no
+  name for (the extra keys of ISO and Japanese keyboards) cannot be seen from
+  here.
 - **A bare single character means what its file meant by it.** Packs from before
   Plover formatting spell with bare characters; in a Plover dictionary a bare `a`
   is a word. Files the user edited are never converted, so `pack.rs` decides at
@@ -206,7 +246,7 @@ marked wrong.
 
 ## Testing
 
-`steno-core` has 117 unit tests covering hyphenation, stroke parsing and its
+`steno-core` has 118 unit tests covering hyphenation, stroke parsing and its
 round-trip against rendering, chord accumulation (including
 staggered/duplicate/reset), greedy multi-stroke translation, pack
 parsing/errors/overlays, reverse-index ranking and tie-breaking, curriculum
@@ -215,17 +255,20 @@ recognising superseded shipped files, plus 44 integration tests: 36 for the
 formatter in `tests/format.rs`, including undo replayed over multi-byte text and
 unspaced languages, seven in `tests/bare_characters.rs` for dictionaries that
 spell with bare characters, and one in `tests/format_memory.rs` that counts
-allocations to keep undo history linear. The `steno-app` layer adds 101: one
+allocations to keep undo history linear. The `steno-app` layer adds 150: one
 headless test per screen and for the keyboard view, chords, formatted output in
 English and Japanese, text fields, file problems, drills and lookup in packs other
 than the shipped ones, the walkthrough, moving between screens, and what stays in
-the window (40, through `nsh_testing::Headless` and the model), packs that spell
+the window (41, through `nsh_testing::Headless` and the model), packs that spell
 with bare characters (6), damaged, missing and unwritable files (23), settings
 migration, progress tracking and refreshing shipped packs (5), the embedded
 font's coverage of the shipped packs (2), the keyboard drawing (2), theme colour
-blending (1), physical key mapping (5), the suppression policy (7), and what the
-user is told when capture fails (10, on a fake capture). They need no display and
-run in about five seconds.
+blending (1), physical key mapping (5), the suppression policy (7), when a grab is
+restarted and what the user is told when capture fails (18, on a fake capture),
+where each key press goes (12), the order between the user's keys and typed text
+(5), which held keys delay a grab (2), what an edit types (4), and the page, the
+undo and a stand-in for the other application staying alike (17). They need no
+display and run in about five seconds.
 
 Two invariants are asserted against the shipped packs specifically:
 
@@ -260,8 +303,8 @@ The OS bindings themselves: `rdev::grab` cannot run without `/dev/input`, and
 enigo's Wayland backend needs a live compositor session. Those paths are
 exercised only by running anysteno on a real desktop. What *is* covered is
 everything around them — the policy that decides what to consume, the fallback
-when a backend fails, and that the failure reaches the screen. The advice given
-for each grab error is not.
+when a backend fails, when a grab is restarted, and that the failure reaches the
+screen. The advice given for each grab error is covered for macOS only.
 
 ## Build
 

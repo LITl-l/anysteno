@@ -137,6 +137,13 @@ impl Engine {
         EngineOutput { stroke: Some(stroke), translations, undo: false }
     }
 
+    /// Forget the keys held so far, so that letting them go is no stroke. For a
+    /// caller that finds out mid-chord that the keys were not meant as one.
+    /// Strokes already completed keep waiting for a longer match.
+    pub fn abandon_chord(&mut self) {
+        self.chord.reset();
+    }
+
     /// Force-resolve any strokes held pending a longer match (call on
     /// space/enter or an idle timeout so buffered words aren't stuck).
     pub fn flush(&mut self) -> Vec<Translation> {
@@ -272,6 +279,17 @@ mod tests {
                 text: "cats".into()
             }]
         );
+    }
+
+    #[test]
+    fn an_abandoned_chord_is_no_stroke_but_keeps_the_strokes_before_it() {
+        let mut e = Engine::new(test_pack());
+        chord(&mut e, &["KeyK", "KeyC", "KeyP"]); // KAT, waiting for a suffix
+        e.on_key(&KeyEvent::down("KeyH"));
+        e.abandon_chord();
+        assert!(e.held_steno_ids().is_empty());
+        assert!(e.on_key(&KeyEvent::up("KeyH")).stroke.is_none());
+        assert_eq!(e.pending(), ["KAT"]);
     }
 
     #[test]

@@ -142,8 +142,16 @@ gives the reason. If watching fails too, which on Linux happens without an X
 display, the Practice screen says that no keys are being captured.
 
 Keys anysteno does not chord are *never* taken. Escape, modifiers, Tab, function
-keys and any unbound letter always reach the system, so a capture can't leave
-you unable to switch away.
+keys and any unbound letter always reach the system, and so does every key you
+press while Ctrl, Alt, Super or Shift is down. Shortcuts keep working, Shift and
+a letter types a capital by hand, and a capture can't leave you unable to switch
+away.
+
+In another application the undo stroke only takes back what anysteno typed since
+you last did something there yourself: pressed any other key, clicked, or
+switched windows. It works by sending backspaces, which would otherwise delete
+your own text. anysteno cannot notice a tap on a touchpad or touchscreen, a window
+that takes the focus by itself, or the extra keys of ISO and Japanese keyboards.
 
 ## Adding or customising a language
 
@@ -245,7 +253,7 @@ for the full design.
 your own Rust toolchain, install `just` yourself; the recipes are the same.
 
 ```sh
-nix-shell --run 'cargo test'      # 262 tests: 161 in steno-core, 101 in steno-app
+nix-shell --run 'cargo test'      # 312 tests: 162 in steno-core, 150 in steno-app
 nix-shell --run 'cargo clippy --all-targets'
 
 # The build without the key-suppressing backend is supported too, so it is
