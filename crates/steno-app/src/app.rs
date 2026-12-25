@@ -156,6 +156,14 @@ impl Model {
         }
     }
 
+    /// Stands in for the capture that system-wide mode would start, which takes
+    /// the real keyboard.
+    #[cfg(test)]
+    pub fn with_capture(mut self, capture: capture::Capture) -> Self {
+        self.capture = Some(capture);
+        self
+    }
+
     // --- reads ----------------------------------------------------------
 
     pub fn pack(&self) -> &Pack {
@@ -482,13 +490,23 @@ impl Model {
             }
             changed = true;
         }
-        // Grab reports a refusal asynchronously, so the backend is settled
-        // here rather than guessed at start-up.
+        // A backend can fail at any time, so its status is read on every poll
+        // rather than settled once at start-up.
         let before = self.suppression_status();
         if let Some(c) = self.capture.as_mut() {
             c.poll();
-            if let Some(note) = c.note() {
-                let message = format!("keys are not suppressed: {note}");
+            let message = match c.status() {
+                capture::Status::NotStarted | capture::Status::Suppressing => None,
+                capture::Status::Observing(reason) => {
+                    Some(format!("keys are not suppressed: {reason}"))
+                }
+                // The status bar outlives this mode, and in-app chording still
+                // works, so this names the global capture.
+                capture::Status::Unavailable(reason) => {
+                    Some(format!("global capture is not running: {reason}"))
+                }
+            };
+            if let Some(message) = message {
                 if self.status != message {
                     self.status = message;
                     changed = true;

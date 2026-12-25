@@ -131,13 +131,14 @@ means taking keys from the rest of the system, which every OS gates:
 
 | OS | What it needs |
 |----|---------------|
-| Linux | Read/write on `/dev/input` and `/dev/uinput` — usually `sudo usermod -aG input $USER`, then log back in. Works on X11 and Wayland alike, because it reads below the display server. |
+| Linux | Read/write on `/dev/input` and `/dev/uinput` — usually `sudo usermod -aG input $USER`, then log back in. A Wayland session also needs XWayland: the keys are read below the display server, but the library that reads them opens an X display as well. |
 | macOS | Grant anysteno **Accessibility** permission in System Settings. |
 | Windows | Nothing; works as-is. |
 
 If anysteno cannot get that access it does not fail silently or pretend: it
 falls back to watching keys instead of consuming them, and the Practice screen
-tells you exactly which permission is missing.
+gives the reason. If watching fails too, which on Linux happens without an X
+display, the Practice screen says that no keys are being captured.
 
 Keys anysteno does not chord are *never* taken. Escape, modifiers, Tab, function
 keys and any unbound letter always reach the system, so a capture can't leave
@@ -239,7 +240,7 @@ for the full design.
 ## Development
 
 ```sh
-nix-shell --run 'cargo test'      # 164 tests: 133 in steno-core, 31 in steno-app
+nix-shell --run 'cargo test'      # 189 tests: 143 in steno-core, 46 in steno-app
 nix-shell --run 'cargo clippy --all-targets'
 
 # The build without the key-suppressing backend is supported too, so it is

@@ -133,7 +133,12 @@ pub fn root(config_dir: String) -> Root {
 #[component]
 pub fn App(props: AppProps) -> impl IntoElement {
     let paths = crate::state::Paths::at(props.config_dir.get().into());
-    let model = Model::new(crate::app::boot(paths));
+    window(Model::new(crate::app::boot(paths)))
+}
+
+/// The window and the timers that drive `model`. Apart from [`App`] so that
+/// tests can run it on a model that does not capture the real keyboard.
+fn window(model: Model) -> impl IntoElement {
     let size = model.settings.window.unwrap_or(DEFAULT_SIZE);
     let store = Store::new(model);
 

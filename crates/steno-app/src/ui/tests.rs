@@ -9,6 +9,8 @@
 
 use std::path::PathBuf;
 
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use nsh_core::element::Root;
 use nsh_core::platform::{Idiom, Os};
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;
@@ -19,7 +21,8 @@ mod compat;
 
 use super::keyboard::{Board, KeyState};
 use crate::app::{boot, Model};
-use crate::state::{Paths, Settings};
+use crate::platform::capture::{Capture, Status};
+use crate::state::{Paths, Screen, Settings};
 use crate::ui::theme::ThemeMode;
 
 // --- harness -------------------------------------------------------------------
@@ -47,7 +50,11 @@ fn returning(screen: &str) -> String {
 }
 
 fn start(dir: &PathBuf) -> Headless {
-    let mut config = EngineConfig::new(super::root(dir.to_string_lossy().into_owned()));
+    start_root(super::root(dir.to_string_lossy().into_owned()))
+}
+
+fn start_root(root: Root) -> Headless {
+    let mut config = EngineConfig::new(root);
     config.environment.os = Os::Linux;
     config.environment.idiom = Idiom::Desktop;
     config.viewport = size(px(980.0), px(760.0));
@@ -384,4 +391,68 @@ fn typing_in_a_field_never_chords() {
     // Leaving the screen takes the field with it, focus report or not.
     m.navigate(crate::state::Screen::Learn);
     assert!(m.wants_keys());
+}
+
+// --- a global capture that fails ------------------------------------------------
+//
+// Always on a fake capture: a real one would take the keyboard of whoever runs
+// the tests.
+
+fn refused_observer(_: Sender<steno_core::KeyEvent>) -> Receiver<String> {
+    let (report, failure) = unbounded();
+    report.send("no display".to_string()).unwrap();
+    failure
+}
+
+/// Settings for a returning user who types into other applications.
+fn system_wide() -> String {
+    returning("Practice").replace("InApp", "SystemWide")
+}
+
+/// Hands the fake capture to the component, whose props must be comparable.
+static CAPTURE: std::sync::Mutex<Option<Capture>> = std::sync::Mutex::new(None);
+
+#[component]
+fn AppOnFakeCapture(props: super::AppProps) -> impl IntoElement {
+    let paths = Paths::at(props.config_dir.get().into());
+    let capture = CAPTURE.lock().unwrap().take().expect("the test left a capture");
+    super::window(Model::new(boot(paths)).with_capture(capture))
+}
+
+#[test]
+fn a_capture_that_dies_while_in_use_is_reported_on_screen() {
+    let dir = profile("capture-dies", Some(&system_wide()));
+    let (capture, grab) = Capture::fake(refused_observer);
+    *CAPTURE.lock().unwrap() = Some(capture);
+    let config_dir = dir.to_string_lossy().into_owned();
+    let mut app = start_root(crate::fonts::register(Root::new::<AppOnFakeCapture>(
+        move || super::AppProps {
+            config_dir: Prop::new(config_dir.clone()),
+        },
+    )));
+    app.wait_for("Raw keys are held back — the other app sees only the translation.")
+        .unwrap();
+
+    grab.send("device lost".to_string()).unwrap();
+    let reason = "device lost — and watching keys failed too: no display";
+    app.wait_for(&format!("The keys you press are not being captured: {reason}."))
+        .unwrap();
+    app.wait_for(&format!("global capture is not running: {reason}")).unwrap();
+}
+
+#[test]
+fn a_capture_that_dies_on_another_screen_is_reported_on_return() {
+    let dir = profile("model-capture-away", Some(&system_wide()));
+    let (capture, grab) = Capture::fake(refused_observer);
+    let mut m = Model::new(boot(Paths::at(dir))).with_capture(capture);
+    m.tick();
+    assert_eq!(m.suppression_status(), Status::Suppressing);
+
+    m.navigate(Screen::Learn);
+    drop(grab);
+    m.tick();
+    m.navigate(Screen::Practice);
+    assert!(m.tick(), "the screen is told to redraw");
+    assert!(m.tick(), "and again once the fallback has failed");
+    assert!(matches!(m.suppression_status(), Status::Unavailable(_)));
 }

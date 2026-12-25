@@ -3,14 +3,16 @@
 //! Two backends, tried in order:
 //!
 //! * **grab** (`rdev::grab`) — *consumes* the keys it takes, so the focused
-//!   application never sees the raw letters. On Linux this goes through evdev,
-//!   which sits below the display server and therefore works on X11 **and**
-//!   Wayland; on Windows it is a low-level keyboard hook; on macOS a
-//!   `CGEventTap`. It needs permission: read/write on `/dev/input` and
-//!   `/dev/uinput` (usually the `input` group) on Linux, Accessibility on macOS.
+//!   application never sees the raw letters. On Linux the keys come from evdev,
+//!   below the display server, but rdev 0.5.3 also opens an X display for the
+//!   keymap and pointer position, so a Wayland session needs XWayland; on
+//!   Windows it is a low-level keyboard hook; on macOS a `CGEventTap`. It needs
+//!   permission: read/write on `/dev/input` and `/dev/uinput` (usually the
+//!   `input` group) on Linux, Accessibility on macOS.
 //! * **listen** (`rdev::listen`) — observe only. Used when grab is unavailable.
 //!   The raw letters still reach the focused app alongside the translation, so
-//!   the app says so rather than pretending otherwise.
+//!   the app says so rather than pretending otherwise. On Linux this is XRecord,
+//!   so without an X display neither backend runs.
 //!
 //! Only keys the active pack actually chords are ever consumed. Everything else
 //! — Escape, modifiers, Tab, function keys, unbound letters — always passes
@@ -22,30 +24,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
-use crossbeam_channel::{unbounded, Receiver};
+use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 use rdev::EventType;
 use steno_core::KeyEvent;
 
 use super::keymap::rdev_key_name;
 
-/// Which backend a capture ended up using.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Backend {
-    /// Grab has been started but has neither failed nor proven itself yet.
-    Starting,
-    /// Keys are consumed; the focused app sees only the translation.
-    Suppressing,
-    /// Keys are observed; the focused app also receives the raw letters.
-    Observing,
-}
-
 /// How long to let `rdev::grab` fail before believing it is running.
 ///
-/// Grab either refuses during setup (returning an error almost immediately) or
-/// blocks forever. There is no success signal to wait for, so the absence of an
-/// error is the only evidence available — but it has to be given time to
-/// arrive, or a slow refusal would be read as success and no capture would run
-/// at all.
+/// Grab usually refuses during setup, returning an error almost immediately, and
+/// otherwise blocks. There is no success signal to wait for, so the absence of
+/// an error is the only evidence available — but it has to be given time to
+/// arrive, or the UI would promise suppression and then take it back.
 const GRAB_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Decides which physical keys the capture thread consumes.
@@ -102,41 +92,46 @@ impl Policy {
 /// What the UI needs to say about suppression right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
-    /// Capture has not been started yet (the user hasn't chosen this mode).
+    /// Capture has not been started yet (the user hasn't chosen this mode), or
+    /// grab has neither failed nor proven itself yet.
     NotStarted,
     /// Raw keys are consumed; only the translation reaches the other app.
     Suppressing,
     /// Raw keys also reach the other app, for this reason.
     Observing(String),
+    /// No backend is running, for this reason. Not a kind of `Observing`, which
+    /// promises that keystrokes still arrive.
+    Unavailable(String),
 }
 
 /// A running global capture.
 pub struct Capture {
     pub events: Receiver<KeyEvent>,
     pub policy: Arc<Policy>,
-    backend: Backend,
-    /// Why suppression is unavailable, when it is.
-    note: Option<String>,
-    /// Carries a grab failure back from the capture thread, whenever it lands.
-    grab_status: Receiver<String>,
+    status: Status,
+    /// Why the backend in use failed. Its thread owns the only sender, so a
+    /// disconnect means the thread has ended.
+    failure: Receiver<String>,
     /// Kept so the observing fallback can be started later.
-    sender: crossbeam_channel::Sender<KeyEvent>,
+    sender: Sender<KeyEvent>,
+    /// A field so that tests can fall back without listening to a real desktop.
+    start_observer: fn(Sender<KeyEvent>) -> Receiver<String>,
     started: std::time::Instant,
 }
 
-/// Start capturing. Returns immediately; call [`Capture::poll`] each frame to
-/// let the outcome settle.
+/// Start capturing. Returns immediately; keep calling [`Capture::poll`] for as
+/// long as the capture is in use, because a backend can fail at any time.
 pub fn spawn() -> Capture {
     let (tx, rx) = unbounded();
     let policy = Arc::new(Policy::new());
-    let (status_tx, status_rx) = unbounded::<String>();
+    let (failure_tx, failure_rx) = unbounded::<String>();
 
     {
         let tx = tx.clone();
         let policy = Arc::clone(&policy);
         thread::spawn(move || {
             if let Some(err) = grab_loop(tx, policy) {
-                let _ = status_tx.send(err);
+                let _ = failure_tx.send(err);
             }
         });
     }
@@ -144,66 +139,89 @@ pub fn spawn() -> Capture {
     Capture {
         events: rx,
         policy,
-        backend: Backend::Starting,
-        note: None,
-        grab_status: status_rx,
+        status: Status::NotStarted,
+        failure: failure_rx,
         sender: tx,
+        start_observer: observe,
         started: std::time::Instant::now(),
     }
 }
 
 impl Capture {
-    /// Resolve the backend. Cheap; intended to be called once per frame.
+    /// Keep the status true to what the backend is doing. Cheap; intended to
+    /// be called on every capture poll.
     pub fn poll(&mut self) {
-        if self.backend != Backend::Starting {
-            return;
+        let reason = match self.failure.try_recv() {
+            Ok(reason) => reason,
+            // rdev can return `Ok(())` when its event loop ends, which is no
+            // error to rdev but leaves nothing capturing here.
+            Err(TryRecvError::Disconnected) => {
+                "the capture thread ended without giving a reason".to_string()
+            }
+            Err(TryRecvError::Empty) => {
+                if self.status == Status::NotStarted && self.started.elapsed() >= GRAB_GRACE {
+                    self.status = Status::Suppressing;
+                }
+                return;
+            }
+        };
+        match &self.status {
+            // `Suppressing` only means that grab has not failed so far.
+            Status::NotStarted | Status::Suppressing => {
+                self.failure = (self.start_observer)(self.sender.clone());
+                self.status = Status::Observing(reason);
+            }
+            // Grab's reason stays in front: it is usually the one the user can
+            // act on, by granting a permission.
+            Status::Observing(grab) => {
+                self.status = Status::Unavailable(format!(
+                    "{grab} — and watching keys failed too: {reason}"
+                ));
+            }
+            Status::Unavailable(_) => {}
         }
-        match self.grab_status.try_recv() {
-            Ok(err) => {
-                self.backend = Backend::Observing;
-                self.note = Some(err);
-                self.start_observing();
-            }
-            Err(_) if self.started.elapsed() >= GRAB_GRACE => {
-                // No refusal in the grace window, so grab is blocking on events.
-                self.backend = Backend::Suppressing;
-            }
-            Err(_) => {}
-        }
-    }
-
-    /// Start the observe-only backend, used when grab refused.
-    fn start_observing(&self) {
-        let tx = self.sender.clone();
-        thread::spawn(move || {
-            let callback = move |event: rdev::Event| forward(&tx, &event);
-            if let Err(err) = rdev::listen(callback) {
-                eprintln!("anysteno: global capture unavailable: {err:?}");
-            }
-        });
     }
 
     pub fn status(&self) -> Status {
-        match self.backend {
-            Backend::Starting => Status::NotStarted,
-            Backend::Suppressing => Status::Suppressing,
-            Backend::Observing => Status::Observing(
-                self.note
-                    .clone()
-                    .unwrap_or_else(|| "suppression unavailable".to_string()),
-            ),
-        }
+        self.status.clone()
     }
 
-    /// The reason suppression is unavailable, once known.
-    pub fn note(&self) -> Option<&str> {
-        self.note.as_deref()
+    /// A capture with no threads behind it, already past the grace period.
+    /// The returned sender plays the grab thread: send a reason to refuse, drop
+    /// it to end without one.
+    #[cfg(test)]
+    pub fn fake(start_observer: fn(Sender<KeyEvent>) -> Receiver<String>) -> (Self, Sender<String>) {
+        let (sender, events) = unbounded();
+        let (grab, failure) = unbounded();
+        let capture = Capture {
+            events,
+            policy: Arc::new(Policy::new()),
+            status: Status::NotStarted,
+            failure,
+            sender,
+            start_observer,
+            started: std::time::Instant::now() - GRAB_GRACE,
+        };
+        (capture, grab)
     }
 }
 
-/// Run `rdev::grab`. Returns `Some(reason)` if it refused; on success it blocks
-/// for the life of the process and never returns.
-fn grab_loop(tx: crossbeam_channel::Sender<KeyEvent>, policy: Arc<Policy>) -> Option<String> {
+/// Start the observe-only backend, used when grab failed. Returns where its own
+/// failure will be reported.
+fn observe(tx: Sender<KeyEvent>) -> Receiver<String> {
+    let (failure_tx, failure_rx) = unbounded();
+    thread::spawn(move || {
+        let callback = move |event: rdev::Event| forward(&tx, &event);
+        if let Err(err) = rdev::listen(callback) {
+            let _ = failure_tx.send(describe_listen_error(&format!("{err:?}")));
+        }
+    });
+    failure_rx
+}
+
+/// Run `rdev::grab`, which blocks for as long as it is capturing. Returns
+/// `Some(reason)` if it failed, `None` if it ended without an error.
+fn grab_loop(tx: Sender<KeyEvent>, policy: Arc<Policy>) -> Option<String> {
     #[cfg(feature = "suppress")]
     {
         let callback = move |event: rdev::Event| -> Option<rdev::Event> {
@@ -250,7 +268,18 @@ fn describe_grab_error(raw: &str) -> String {
     raw.to_string()
 }
 
-fn forward(tx: &crossbeam_channel::Sender<KeyEvent>, event: &rdev::Event) {
+/// Turn rdev's error into something a user can act on.
+fn describe_listen_error(raw: &str) -> String {
+    // rdev reports a missing display as `KeyboardError`, because it opens the
+    // keymap first.
+    let no_x = ["KeyboardError", "MissingDisplayError", "XRecordExtensionError"];
+    if cfg!(target_os = "linux") && no_x.contains(&raw) {
+        return "it needs an X11 display (XWayland counts) with the XRecord extension".to_string();
+    }
+    raw.to_string()
+}
+
+fn forward(tx: &Sender<KeyEvent>, event: &rdev::Event) {
     match event.event_type {
         EventType::KeyPress(key) => {
             let _ = tx.send(KeyEvent::down(rdev_key_name(key)));
@@ -338,5 +367,112 @@ mod tests {
         .join();
         assert!(p.keys.is_poisoned());
         assert!(!p.consumes("KeyS"), "must fail open when the lock is poisoned");
+    }
+
+    // --- what the user is told about the backend ----------------------------
+
+    const DENIED: &str = "no permission to read /dev/input";
+
+    fn healthy_observer(_: Sender<KeyEvent>) -> Receiver<String> {
+        let (report, failure) = unbounded();
+        // Dropping the sender would say that the observer has ended.
+        std::mem::forget(report);
+        failure
+    }
+
+    fn refused_observer(_: Sender<KeyEvent>) -> Receiver<String> {
+        let (report, failure) = unbounded();
+        report.send("no X11 display".to_string()).unwrap();
+        failure
+    }
+
+    fn silently_ended_observer(_: Sender<KeyEvent>) -> Receiver<String> {
+        unbounded().1
+    }
+
+    fn polled(capture: &mut Capture) -> Status {
+        capture.poll();
+        capture.status()
+    }
+
+    #[test]
+    fn suppression_is_not_claimed_until_grab_had_time_to_refuse() {
+        let (mut capture, _grab) = Capture::fake(healthy_observer);
+        capture.started = std::time::Instant::now();
+        assert_eq!(polled(&mut capture), Status::NotStarted);
+    }
+
+    #[test]
+    fn a_grab_that_does_not_refuse_is_reported_as_suppressing() {
+        let (mut capture, _grab) = Capture::fake(healthy_observer);
+        assert_eq!(polled(&mut capture), Status::Suppressing);
+        assert_eq!(polled(&mut capture), Status::Suppressing);
+    }
+
+    #[test]
+    fn an_immediate_refusal_is_reported_with_its_reason() {
+        let (mut capture, grab) = Capture::fake(healthy_observer);
+        grab.send(DENIED.to_string()).unwrap();
+        assert_eq!(polled(&mut capture), Status::Observing(DENIED.to_string()));
+        drop(grab);
+        assert_eq!(
+            polled(&mut capture),
+            Status::Observing(DENIED.to_string()),
+            "a working observer stays reported as observing"
+        );
+    }
+
+    #[test]
+    fn a_refusal_after_the_grace_period_withdraws_the_suppression_claim() {
+        let (mut capture, grab) = Capture::fake(healthy_observer);
+        assert_eq!(polled(&mut capture), Status::Suppressing);
+        grab.send(DENIED.to_string()).unwrap();
+        assert_eq!(polled(&mut capture), Status::Observing(DENIED.to_string()));
+    }
+
+    #[test]
+    fn a_grab_that_ends_without_an_error_is_not_reported_as_suppressing() {
+        for already_suppressing in [false, true] {
+            let (mut capture, grab) = Capture::fake(healthy_observer);
+            if already_suppressing {
+                assert_eq!(polled(&mut capture), Status::Suppressing);
+            }
+            drop(grab);
+            let status = polled(&mut capture);
+            assert!(matches!(status, Status::Observing(_)), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_observer_is_reported_with_both_reasons() {
+        let (mut capture, grab) = Capture::fake(refused_observer);
+        grab.send(DENIED.to_string()).unwrap();
+        capture.poll();
+        let status = polled(&mut capture);
+        let Status::Unavailable(reason) = &status else {
+            panic!("nothing is captured, but the status is {status:?}");
+        };
+        assert!(reason.contains(DENIED), "{reason}");
+        assert!(reason.contains("no X11 display"), "{reason}");
+        assert_eq!(polled(&mut capture), status, "the reason survives later polls");
+    }
+
+    #[test]
+    fn an_observer_that_ends_without_an_error_is_reported_too() {
+        let (mut capture, grab) = Capture::fake(silently_ended_observer);
+        grab.send(DENIED.to_string()).unwrap();
+        capture.poll();
+        let status = polled(&mut capture);
+        assert!(
+            matches!(&status, Status::Unavailable(reason) if reason.contains(DENIED)),
+            "{status:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_x_display_is_named_rather_than_shown_as_an_rdev_error() {
+        let raw = format!("{:?}", rdev::ListenError::KeyboardError);
+        assert!(describe_listen_error(&raw).contains("X11 display"));
     }
 }
