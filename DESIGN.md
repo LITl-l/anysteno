@@ -215,16 +215,17 @@ recognising superseded shipped files, plus 44 integration tests: 36 for the
 formatter in `tests/format.rs`, including undo replayed over multi-byte text and
 unspaced languages, seven in `tests/bare_characters.rs` for dictionaries that
 spell with bare characters, and one in `tests/format_memory.rs` that counts
-allocations to keep undo history linear. The `steno-app` layer adds 85: one
+allocations to keep undo history linear. The `steno-app` layer adds 101: one
 headless test per screen and for the keyboard view, chords, formatted output in
-English and Japanese, text fields, file problems, and drills and lookup in packs
-other than the shipped ones (24, through `nsh_testing::Headless` and the model),
-packs that spell with bare characters (6), damaged, missing and unwritable files
-(23), settings migration, progress tracking and refreshing shipped packs (5), the
-embedded font's coverage of the shipped packs (2), the keyboard drawing (2),
-theme colour blending (1), physical key mapping (5), the suppression policy (7),
-and what the user is told when capture fails (10, on a fake capture). They need
-no display and run in about two seconds.
+English and Japanese, text fields, file problems, drills and lookup in packs other
+than the shipped ones, the walkthrough, moving between screens, and what stays in
+the window (40, through `nsh_testing::Headless` and the model), packs that spell
+with bare characters (6), damaged, missing and unwritable files (23), settings
+migration, progress tracking and refreshing shipped packs (5), the embedded
+font's coverage of the shipped packs (2), the keyboard drawing (2), theme colour
+blending (1), physical key mapping (5), the suppression policy (7), and what the
+user is told when capture fails (10, on a fake capture). They need no display and
+run in about five seconds.
 
 Two invariants are asserted against the shipped packs specifically:
 

@@ -78,16 +78,21 @@ impl Engine {
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
         if !on {
-            self.chord.reset();
-            self.translator.clear();
+            self.reset();
         }
+    }
+
+    /// Abandon the chord in progress and any strokes awaiting a longer match,
+    /// for a caller that stops passing on key events part-way through a chord.
+    pub fn reset(&mut self) {
+        self.chord.reset();
+        self.translator.clear();
     }
 
     /// Swap the active language pack, resetting transient state.
     pub fn set_pack(&mut self, pack: Pack) {
         self.pack = pack;
-        self.chord.reset();
-        self.translator.clear();
+        self.reset();
     }
 
     /// Feed one raw key event. Non-steno keys and events while disabled are

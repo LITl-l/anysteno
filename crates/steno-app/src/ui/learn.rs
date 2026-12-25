@@ -81,6 +81,13 @@ impl LearnState {
         }
     }
 
+    /// Forget the strokes of a word that needs more of them, without judging it.
+    pub fn abandon_word(&mut self) {
+        if let Some(drill) = self.drill.as_mut() {
+            drill.take_back();
+        }
+    }
+
     fn record(&mut self, answer: Answer) {
         let wrote: Vec<String> = answer
             .wrote

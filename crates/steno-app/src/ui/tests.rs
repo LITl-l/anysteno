@@ -15,7 +15,7 @@ use nsh_core::platform::{Idiom, Os};
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
-use steno_core::{Curriculum, Pack};
+use steno_core::{Curriculum, KeyEvent, Pack};
 
 mod compat;
 
@@ -50,14 +50,19 @@ fn returning(screen: &str) -> String {
 }
 
 fn start(dir: &PathBuf) -> Headless {
-    start_root(super::root(dir.to_string_lossy().into_owned()))
+    start_at(dir, 980.0, 760.0)
 }
 
-fn start_root(root: Root) -> Headless {
+fn start_at(dir: &PathBuf, width: f32, height: f32) -> Headless {
+    let root = super::root(dir.to_string_lossy().into_owned());
+    start_root(root, width, height)
+}
+
+fn start_root(root: Root, width: f32, height: f32) -> Headless {
     let mut config = EngineConfig::new(root);
     config.environment.os = Os::Linux;
     config.environment.idiom = Idiom::Desktop;
-    config.viewport = size(px(980.0), px(760.0));
+    config.viewport = size(px(width), px(height));
     let mut app = Headless::start(config).expect("engine starts");
     app.first_render().expect("first render");
     app
@@ -644,11 +649,10 @@ fn a_capture_that_dies_while_in_use_is_reported_on_screen() {
     let (capture, grab) = Capture::fake(refused_observer);
     *CAPTURE.lock().unwrap() = Some(capture);
     let config_dir = dir.to_string_lossy().into_owned();
-    let mut app = start_root(crate::fonts::register(Root::new::<AppOnFakeCapture>(
-        move || super::AppProps {
-            config_dir: Prop::new(config_dir.clone()),
-        },
-    )));
+    let root = crate::fonts::register(Root::new::<AppOnFakeCapture>(move || super::AppProps {
+        config_dir: Prop::new(config_dir.clone()),
+    }));
+    let mut app = start_root(root, 980.0, 760.0);
     app.wait_for("Raw keys are held back — the other app sees only the translation.")
         .unwrap();
 
@@ -674,4 +678,322 @@ fn a_capture_that_dies_on_another_screen_is_reported_on_return() {
     assert!(m.tick(), "the screen is told to redraw");
     assert!(m.tick(), "and again once the fallback has failed");
     assert!(matches!(m.suppression_status(), Status::Unavailable(_)));
+}
+
+// --- moving between screens, and what must stay on them ---------------------------
+
+/// Add `entries` to the English pack of the profile at `dir`, as a user would.
+fn user_dictionary(dir: &std::path::Path, entries: &str) {
+    let paths = Paths::at(dir.to_path_buf());
+    paths.seed_default_packs();
+    std::fs::write(paths.packs_dir.join("en-beginner/user.json"), entries).expect("user.json");
+}
+
+#[test]
+fn a_key_let_go_on_another_screen_leaves_the_chord() {
+    for away in [Screen::Learn, Screen::Dictionary, Screen::Settings] {
+        let mut m = model("model-left-key", "Practice");
+        m.key("KeyC", "c", true, false);
+        m.navigate(away);
+        assert!(m.held().is_empty(), "left for {away:?} with a key in the chord");
+        m.key("KeyC", "c", false, false);
+        m.navigate(Screen::Practice);
+        chord(&mut m, "THE");
+        assert_eq!(m.output(), "the", "after {away:?}");
+    }
+}
+
+#[test]
+fn a_key_still_down_on_return_writes_nothing() {
+    let mut m = model("model-held-return", "Practice");
+    m.key("KeyC", "c", true, false);
+    m.navigate(Screen::Dictionary);
+    m.navigate(Screen::Practice);
+    m.key("KeyC", "c", true, true);
+    assert!(m.held().is_empty());
+    m.key("KeyC", "c", false, false);
+    assert_eq!((m.output().as_str(), m.practice.feed.len()), ("", 0));
+    chord(&mut m, "THE");
+    assert_eq!(m.output(), "the");
+}
+
+/// The global capture does not mark auto-repeat, so a key held all along looks
+/// pressed anew each time it repeats.
+#[test]
+fn a_captured_key_still_down_on_return_writes_nothing() {
+    let dir = profile("model-captured-return", Some(&system_wide()));
+    let mut m = Model::new(boot(Paths::at(dir)));
+    m.captured(vec![KeyEvent::down("KeyC")]);
+    assert_eq!(m.held(), ["A"]);
+    m.navigate(Screen::Settings);
+    m.captured(vec![KeyEvent::down("KeyC")]);
+    m.navigate(Screen::Practice);
+    m.captured(vec![KeyEvent::down("KeyC")]);
+    assert!(m.held().is_empty());
+    m.captured(vec![KeyEvent::up("KeyC")]);
+    assert_eq!((m.output().as_str(), m.practice.feed.len()), ("", 0));
+
+    // Let go, it chords again.
+    m.captured(vec![KeyEvent::down("KeyC"), KeyEvent::up("KeyC")]);
+    assert_eq!(m.practice.feed.len(), 1);
+}
+
+#[test]
+fn a_captured_key_let_go_on_another_screen_chords_again() {
+    let dir = profile("model-captured-left", Some(&system_wide()));
+    let mut m = Model::new(boot(Paths::at(dir)));
+    m.captured(vec![KeyEvent::down("KeyC")]);
+    m.navigate(Screen::Dictionary);
+    assert!(m.held().is_empty());
+    m.captured(vec![KeyEvent::up("KeyC")]);
+    m.navigate(Screen::Practice);
+    m.captured(vec![KeyEvent::down("KeyC"), KeyEvent::up("KeyC")]);
+    assert_eq!(m.practice.feed.len(), 1);
+}
+
+#[test]
+fn switching_translation_off_and_on_drops_the_key_that_was_down() {
+    let dir = profile("model-toggle", Some(&system_wide()));
+    let mut m = Model::new(boot(Paths::at(dir)));
+    m.captured(vec![KeyEvent::down("KeyC")]);
+    m.set_enabled(false);
+    m.captured(vec![KeyEvent::down("KeyC")]);
+    m.set_enabled(true);
+    m.captured(vec![KeyEvent::down("KeyC")]);
+    assert!(m.held().is_empty());
+    m.captured(vec![KeyEvent::up("KeyC")]);
+    assert_eq!((m.output().as_str(), m.practice.feed.len()), ("", 0));
+}
+
+#[test]
+fn a_key_down_when_the_walkthrough_ends_is_dropped() {
+    let mut m = Model::new(boot(Paths::at(profile("model-walkthrough-key", None))));
+    m.key("KeyC", "c", true, false);
+    m.finish_onboarding();
+    assert!(m.held().is_empty());
+}
+
+#[test]
+fn a_key_down_when_a_lesson_starts_is_dropped() {
+    let mut m = model("model-lesson-key", "Learn");
+    m.key("KeyC", "c", true, false);
+    m.start_lesson(0);
+    assert!(m.held().is_empty());
+}
+
+/// A finished stroke that waits for a longer entry belongs to the page it was
+/// chorded on: it is written there, and joins nothing on the next screen.
+#[test]
+fn a_stroke_still_waiting_is_settled_on_the_page_it_was_chorded_on() {
+    let dir = profile("model-waiting", Some(&returning("Practice")));
+    user_dictionary(&dir, r#"{"KAT/-S": "cats"}"#);
+    let mut m = Model::new(boot(Paths::at(dir)));
+    chord(&mut m, "KAT");
+    assert_eq!(m.pending(), ["KAT"], "waits for KAT/-S");
+    m.navigate(Screen::Learn);
+    assert!(m.pending().is_empty());
+    assert_eq!(m.output(), "cat");
+}
+
+/// The same goes for a word whose first stroke was played in a lesson, except
+/// that nothing is written there: the lesson goes on where it was.
+#[test]
+fn a_half_written_word_does_not_wait_while_its_lesson_is_left() {
+    let dict = r#"{"A": "a", "K": "k", "A/K": "joined"}"#;
+    let mut app = start(&own_pack("learn-left", "Learn", dict, str::to_string));
+    app.press("id:start-lesson-0").unwrap();
+    app.press_key("c").unwrap(); // A
+    app.press_key("s").unwrap(); // K
+    app.wait_for("word 3 of 3").unwrap();
+    app.press_key("c").unwrap();
+    app.wait_for("A so far — the word takes another stroke").unwrap();
+
+    app.press("text:Practice").unwrap();
+    app.wait_for("recent strokes").unwrap();
+    app.press("text:Learn").unwrap();
+    app.wait_for("word 3 of 3").unwrap();
+    assert!(!app.shows("A so far — the word takes another stroke"));
+    assert!(!app.shows("1 try on this word"), "leaving is no answer");
+    app.press_key("s").unwrap();
+    app.wait_for("Not quite — that gave “k”").unwrap();
+}
+
+#[test]
+fn changing_language_drops_the_chord_on_show() {
+    let dir = profile("lookup-language", Some(&returning("Dictionary")));
+    let mut app = start(&dir);
+    app.wait_for("id:search").unwrap();
+    app.type_text("id:search", "world").unwrap();
+    app.press("text:world").unwrap();
+    app.wait_for("id:chord").unwrap();
+    app.press("text:Settings").unwrap();
+    app.wait_for("id:pack-menu").unwrap();
+    app.press("id:pack-menu").unwrap();
+    app.press("text:日本語 (Beginner)").unwrap();
+    app.wait_until("pack saved", SETTLE, |_| saved(&dir).pack_code == "ja-beginner")
+        .unwrap();
+    app.press("text:Dictionary").unwrap();
+    app.wait_for("id:search").unwrap();
+    assert_eq!(count(&app, "id:chord"), 0);
+}
+
+#[test]
+fn the_walkthrough_offers_no_other_screen_until_it_is_done() {
+    let mut app = start(&profile("walkthrough-nav", None));
+    app.wait_for("Welcome to anysteno").unwrap();
+    for screen in Screen::ALL {
+        assert_eq!(count(&app, &format!("text:{}", screen.label())), 0, "{screen:?}");
+    }
+    app.press("Start the first lesson").unwrap();
+    app.wait_for("English (Beginner) — lessons").unwrap();
+    app.press("text:Settings").unwrap();
+    app.wait_for("Packs on disk").unwrap();
+}
+
+#[test]
+fn the_walkthrough_shows_what_a_chord_wrote() {
+    let dir = profile("walkthrough-answer", None);
+    // `A` begins a longer entry, yet the walkthrough promises the word at once.
+    user_dictionary(&dir, r#"{"A": "apple", "A/A": "apples"}"#);
+    let mut app = start(&dir);
+    app.wait_for("Welcome to anysteno").unwrap();
+    app.press_key("c").unwrap();
+    app.wait_for("text:apple").unwrap();
+    // The undo chord it goes on to describe takes the word away again.
+    app.press_key("t").unwrap();
+    app.wait_for_gone("text:apple", SETTLE).unwrap();
+}
+
+/// "Hold the outlined keys", it says, so there must be one key per letter.
+#[test]
+fn the_walkthrough_outlines_exactly_the_keys_to_hold() {
+    for pack in steno_core::defaults::EMBEDDED {
+        let code = pack.code;
+        let pack = pack.load().expect("parses");
+        let settings = returning("Learn")
+            .replace("en-beginner", code)
+            .replace(r#""onboarded":true"#, r#""onboarded":false"#);
+        let mut app = start(&profile(&format!("walkthrough-{code}"), Some(&settings)));
+        app.wait_for("Welcome to anysteno").unwrap();
+        let outlined: Vec<&str> = Board::new(&pack.layout, &[], &[])
+            .rows
+            .iter()
+            .flatten()
+            .map(|cap| cap.physical)
+            .filter(|key| count(&app, &format!("id:key-{key}-hint")) == 1)
+            .collect();
+        let letters: std::collections::HashSet<_> =
+            outlined.iter().map(|key| pack.layout.steno_for(key)).collect();
+        assert!(outlined.len() >= 2, "{code}: a chord");
+        assert_eq!(letters.len(), outlined.len(), "{code}: {outlined:?}");
+    }
+}
+
+fn bounds(app: &Headless, selector: &str) -> Bounds<Points> {
+    app.screen()
+        .layout(selector)
+        .expect("one view")
+        .unwrap_or_else(|| panic!("{selector} is laid out"))
+        .bounds
+}
+
+#[test]
+fn the_drills_keyboard_is_centred_under_its_word() {
+    let dir = profile("wide-drill", Some(&returning("Learn")));
+    let mut app = start_at(&dir, 1270.0, 930.0);
+    app.wait_for("id:start-lesson-0").unwrap();
+    app.press("id:start-lesson-0").unwrap();
+    app.wait_for("id:keyboard").unwrap();
+    let centre = |b: Bounds<Points>| b.origin.x.0 + b.size.width.0 / 2.0;
+    let (word, keys) = (centre(bounds(&app, "id:prompt")), centre(bounds(&app, "id:keyboard")));
+    assert!((word - keys).abs() <= 1.0, "word at {word}, keyboard at {keys}");
+}
+
+/// However much has been written, the end of the text, the keyboard and the
+/// strokes all stay in the window, and the start is a scroll away.
+#[test]
+fn practice_keeps_the_newest_text_and_the_keyboard_in_the_window() {
+    for (width, height) in [(720.0, 560.0), (1270.0, 930.0)] {
+        let dir = profile(&format!("long-{width}"), Some(&returning("Practice")));
+        let line = "the quick brown fox jumps over the lazy dog ".repeat(20);
+        user_dictionary(&dir, &format!(r#"{{"A": "{}"}}"#, line.trim_end()));
+        let mut app = start_at(&dir, width, height);
+        app.wait_for("recent strokes").unwrap();
+        let bottom = |b: Bounds<Points>| b.origin.y.0 + b.size.height.0;
+        let check = |app: &Headless, when: &str| {
+            let (page, text) = (bounds(app, "id:page"), bounds(app, "id:output"));
+            assert!(page.size.height.0 >= 20.0, "{when}: no room for a line: {page:?}");
+            assert!(
+                (bottom(text) - bottom(page)).abs() <= 1.0,
+                "{when} at {width}x{height}: text ends at {}, page at {}",
+                bottom(text),
+                bottom(page)
+            );
+            let status_bar = bounds(app, "text:ready").origin.y.0;
+            for part in ["id:page", "id:keyboard", "id:feed"] {
+                let b = bounds(app, part);
+                assert!(
+                    b.origin.y.0 >= 0.0 && bottom(b) <= status_bar,
+                    "{when} at {width}x{height}: {part} is at {b:?}"
+                );
+            }
+        };
+        for _ in 0..12 {
+            app.press_key("c").unwrap();
+        }
+        check(&app, "after writing");
+
+        app.wheel("id:page", point(px(0.0), px(-100_000.0))).unwrap();
+        let (page, text) = (bounds(&app, "id:page"), bounds(&app, "id:output"));
+        assert!((page.origin.y.0 - text.origin.y.0).abs() <= 1.0, "the start can be read again");
+
+        app.press_key("c").unwrap();
+        check(&app, "writing after scrolling back");
+
+        app.set_viewport(size(px(width + 60.0), px(height + 40.0))).unwrap();
+        app.set_viewport(size(px(width), px(height))).unwrap();
+        check(&app, "after resizing");
+    }
+}
+
+/// Any press takes the keyboard focus off the shell, whether or not the button
+/// is still there afterwards; the next chord must reach the app all the same.
+#[test]
+fn chords_still_arrive_after_any_button() {
+    let mut app = start(&profile("focus-drill", None));
+    let judged = |app: &mut Headless, after: &str| {
+        app.press_key("t").unwrap();
+        app.press_key("d").unwrap();
+        app.wait_for("1 try on this word")
+            .unwrap_or_else(|e| panic!("after {after}: {e}"));
+    };
+    app.wait_for("Welcome to anysteno").unwrap();
+    app.press("Start the first lesson").unwrap();
+    app.wait_for("id:start-lesson-0").unwrap();
+    app.press("id:start-lesson-0").unwrap();
+    judged(&mut app, "Start");
+    app.press("Skip word").unwrap();
+    judged(&mut app, "Skip word");
+
+    while count(&app, "text:Lesson complete") == 0 {
+        app.press("Skip word").unwrap();
+    }
+    app.press("Repeat").unwrap();
+    judged(&mut app, "Repeat");
+    while count(&app, "text:Lesson complete") == 0 {
+        app.press("Skip word").unwrap();
+    }
+    app.press("Next lesson").unwrap();
+    judged(&mut app, "Next lesson");
+    app.press("End lesson").unwrap();
+    app.press("id:start-lesson-0").unwrap();
+    judged(&mut app, "End lesson and Start");
+
+    app.press("text:Practice").unwrap();
+    for (button, strokes) in [("Clear", "1"), ("Undo", "2"), ("Type here", "3")] {
+        app.press(button).unwrap();
+        app.press_key("c").unwrap();
+        app.wait_for(&format!("text:{strokes}"))
+            .unwrap_or_else(|e| panic!("after {button}: {e}"));
+    }
 }

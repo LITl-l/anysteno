@@ -13,6 +13,8 @@
 //! change (`ui::Store`); key events and a capture poll timer are the only
 //! things that drive it besides button presses.
 
+use std::collections::HashSet;
+
 use steno_core::{
     Curriculum, Engine, Entry, Formatter, KeyEvent, Output, Pack, ReverseIndex, Translation,
 };
@@ -23,9 +25,10 @@ use crate::platform::keymap::{is_layout_name, is_space, nsh_key_name};
 use crate::state::{load_packs, LoadedPacks, LoadedSettings, Mode, Paths, Screen, Settings};
 use crate::ui::learn::LearnState;
 use crate::ui::lookup::LookupState;
+use crate::ui::onboarding::WalkthroughState;
 use crate::ui::practice::PracticeState;
 use crate::ui::theme::{Theme, ThemeMode};
-use crate::ui::{learn, practice};
+use crate::ui::{learn, onboarding, practice};
 
 /// Something the engine produced, in the order it happened.
 #[derive(Debug, Clone)]
@@ -98,11 +101,15 @@ pub struct Model {
 
     capture: Option<capture::Capture>,
     injector: Option<Injector>,
+    /// Keys the global capture has reported down and not yet up. It reports
+    /// auto-repeat as further presses, so only this tells the two apart.
+    captured_down: HashSet<String>,
 
     /// Renders what is written on the Practice screen with the pack's Plover
     /// formatting, and remembers each step so undo removes exactly that.
     formatter: Formatter,
 
+    pub walkthrough: WalkthroughState,
     pub learn: LearnState,
     pub practice: PracticeState,
     pub lookup: LookupState,
@@ -168,7 +175,9 @@ impl Model {
             index,
             capture: None,
             injector: None,
+            captured_down: HashSet::new(),
             formatter,
+            walkthrough: WalkthroughState::default(),
             learn: LearnState::default(),
             practice: PracticeState::default(),
             lookup: LookupState::default(),
@@ -324,6 +333,9 @@ impl Model {
         // A drill from the previous language would be nonsense here.
         self.learn = LearnState::default();
         self.practice.clear();
+        // Its strokes belong to the old pack, and mean something else (or
+        // nothing) on the new pack's keyboard.
+        self.lookup.selected = None;
         self.formatter = new_formatter(self.engine.pack(), self.settings.mode);
     }
 
@@ -378,12 +390,26 @@ impl Model {
         // report losing the focus as it unmounts.
         self.typing = false;
         if self.settings.screen != screen {
+            // A stroke still waiting for a longer entry was finished on this
+            // page, so its text stays here. In system-wide mode it is dropped
+            // instead: coming here took the focus from the document it was
+            // meant for, and typing it now would send it to anysteno itself.
+            if self.settings.screen == Screen::Practice && !self.system_wide() {
+                let mut events = Vec::new();
+                self.settle(&mut events);
+                self.dispatch(&events);
+            }
+            // The next screen may take no keys, and then never hears of the
+            // release that would end this chord.
+            self.engine.reset();
+            self.learn.abandon_word();
             self.settings.screen = screen;
             self.dirty = true;
         }
     }
 
     pub fn finish_onboarding(&mut self) {
+        self.engine.reset();
         self.settings.onboarded = true;
         self.settings.screen = Screen::Learn;
         self.dirty = true;
@@ -430,6 +456,8 @@ impl Model {
     // --- learn actions ---------------------------------------------------
 
     pub fn start_lesson(&mut self, index: usize) {
+        // Keys pressed on the lesson list are no answer to the first word.
+        self.engine.reset();
         self.learn.start(&self.curriculum, index);
     }
 
@@ -539,9 +567,7 @@ impl Model {
         let mut events = Vec::new();
         if is_space(code, key) {
             if down {
-                for t in self.engine.flush() {
-                    push_translation(t, &mut events);
-                }
+                self.settle(&mut events);
                 if self.settings.screen == Screen::Learn {
                     self.learn.settle(self.engine.pack());
                 }
@@ -559,10 +585,22 @@ impl Model {
                 KeyEvent::up(name)
             });
             collect(out, &mut events);
+            // The walkthrough promises the word as the last key comes up, and
+            // has not said that Space settles a stroke that could go on.
+            if self.onboarding() {
+                self.settle(&mut events);
+            }
         }
         self.dispatch(&events);
         // Holding a key changes the keyboard highlight even with no event.
         true
+    }
+
+    /// Resolve strokes still waiting for a longer entry.
+    fn settle(&mut self, events: &mut Vec<StenoEvent>) {
+        for t in self.engine.flush() {
+            push_translation(t, events);
+        }
     }
 
     /// The capture poll: runs every few milliseconds. Returns whether anything
@@ -573,9 +611,8 @@ impl Model {
             // drain anything the thread queued so the channel can't grow
             // without bound.
             self.sync_suppression(false);
-            if let Some(c) = &self.capture {
-                while c.events.try_recv().is_ok() {}
-            }
+            let batch = self.drain_capture();
+            self.captured(batch);
             return false;
         }
 
@@ -616,14 +653,32 @@ impl Model {
         // the user leaves this mode, every key goes back to the OS.
         self.sync_suppression(true);
 
-        let mut batch = Vec::new();
-        if let Some(c) = &self.capture {
-            while let Ok(ev) = c.events.try_recv() {
-                batch.push(ev);
+        let batch = self.drain_capture();
+        self.captured(batch) || changed
+    }
+
+    fn drain_capture(&self) -> Vec<KeyEvent> {
+        self.capture
+            .as_ref()
+            .map(|c| c.events.try_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Keys from the global capture, in order. Returns whether anything
+    /// changed that the screen shows.
+    pub(crate) fn captured(&mut self, mut batch: Vec<KeyEvent>) -> bool {
+        // Kept up on every screen, or a key held while Practice was left and
+        // reopened would start a chord with its next repeat.
+        batch.retain(|ev| {
+            if ev.pressed {
+                self.captured_down.insert(ev.physical.clone())
+            } else {
+                self.captured_down.remove(&ev.physical);
+                true
             }
-        }
-        if batch.is_empty() {
-            return changed;
+        });
+        if batch.is_empty() || !self.system_wide() {
+            return false;
         }
         let mut events = Vec::new();
         for ev in batch {
@@ -636,7 +691,11 @@ impl Model {
 
     /// Feed the active screen.
     fn dispatch(&mut self, events: &[StenoEvent]) {
-        if self.onboarding() || events.is_empty() {
+        if events.is_empty() {
+            return;
+        }
+        if self.onboarding() {
+            onboarding::handle_events(&mut self.walkthrough, events);
             return;
         }
         match self.settings.screen {
