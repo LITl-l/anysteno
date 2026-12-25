@@ -7,6 +7,11 @@
 /// Characters per "word" in the conventional WPM definition.
 const CHARS_PER_WORD: f64 = 5.0;
 
+/// How long a session must have run before its rate means anything. The clock
+/// can only start with the first stroke, so the time that stroke took is
+/// missing; after a word or two that alone multiplies the rate.
+const MIN_SAMPLE_MS: u64 = 10_000;
+
 /// Counters for one session, plus the derived rates the UI displays.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionStats {
@@ -64,11 +69,12 @@ impl SessionStats {
         self.elapsed_ms
     }
 
-    /// Words per minute, or `None` before there is anything to measure. The
-    /// `None` is deliberate: showing "0 wpm" at the start of a session reads as
-    /// a score rather than an absence of data.
+    /// Words per minute, or `None` in the first seconds and before there is
+    /// anything to measure. The `None` is deliberate: a figure at the start of a
+    /// session, "0 wpm" included, reads as a score rather than an absence of
+    /// data.
     pub fn wpm(&self) -> Option<f64> {
-        if self.elapsed_ms == 0 || self.chars == 0 {
+        if self.elapsed_ms < MIN_SAMPLE_MS || self.chars == 0 {
             return None;
         }
         let minutes = self.elapsed_ms as f64 / 60_000.0;
@@ -138,6 +144,20 @@ mod tests {
         assert_eq!(s.wpm(), None);
         s.set_elapsed_ms(60_000);
         assert_eq!(s.wpm(), Some(0.6));
+    }
+
+    /// Two letters 55 ms apart are not 436 words per minute.
+    #[test]
+    fn wpm_is_absent_while_the_sample_is_too_short() {
+        let mut s = SessionStats::new();
+        s.record_item("a", true);
+        s.record_item("b", true);
+        s.set_elapsed_ms(55);
+        assert_eq!(s.wpm(), None);
+        s.set_elapsed_ms(9_999);
+        assert_eq!(s.wpm(), None);
+        s.set_elapsed_ms(10_000);
+        assert!(s.wpm().is_some());
     }
 
     /// WPM counts characters, not bytes — kana must not score triple.

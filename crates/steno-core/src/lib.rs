@@ -62,7 +62,7 @@ pub use dictionary::{Dictionary, Translation, Translator};
 pub use engine::{Engine, EngineOutput, KeyEvent};
 pub use format::{display, format, Formatter, Output};
 pub use layout::Layout;
-pub use lesson::{Curriculum, Drill, DrillOutcome, Lesson, LessonItem};
+pub use lesson::{Answer, Curriculum, Drill, DrillOutcome, Lesson, LessonItem};
 pub use pack::{Pack, PackError};
 pub use reverse::{Entry, ReverseIndex};
 pub use stats::SessionStats;

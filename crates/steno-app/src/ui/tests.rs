@@ -292,6 +292,200 @@ fn file_problems_are_shown_on_screen_with_where_the_backup_is() {
     app.wait_for("1 problem(s)").unwrap();
 }
 
+/// A returning user of a pack of their own: English with this dictionary, and
+/// `edit` applied to its layout.
+fn own_pack(name: &str, screen: &str, dict: &str, edit: impl Fn(&str) -> String) -> PathBuf {
+    let dir = profile(name, Some(&returning(screen).replace("en-beginner", "own")));
+    let en = steno_core::defaults::embedded("en-beginner").expect("shipped pack");
+    let pack = dir.join("packs/own");
+    std::fs::create_dir_all(&pack).expect("pack dir");
+    std::fs::write(pack.join("pack.toml"), en.pack_toml.replace("en-beginner", "own")).unwrap();
+    std::fs::write(pack.join("layout.toml"), edit(en.layout_toml)).unwrap();
+    std::fs::write(pack.join("dict.json"), dict).unwrap();
+    dir
+}
+
+/// `a` also starts the entry `A/K`, which is what answering `a` and then `k`
+/// amounts to for the engine.
+#[test]
+fn learn_accepts_a_word_that_starts_a_longer_entry() {
+    let dict = r#"{"A": "a", "K": "k", "A/K": "joined"}"#;
+    let mut app = start(&own_pack("learn-prefix", "Learn", dict, str::to_string));
+    app.press("id:start-lesson-0").unwrap();
+
+    app.wait_for("word 1 of 3").unwrap();
+    app.press_key("c").unwrap(); // A
+    app.wait_for("word 2 of 3").unwrap();
+    app.press_key("s").unwrap(); // K
+    app.wait_for("word 3 of 3").unwrap();
+
+    // "joined" takes both strokes: after one, the screen says it is waiting
+    // and lights up the next chord.
+    assert_eq!(count(&app, "id:key-KeyC-hint"), 1);
+    app.press_key("c").unwrap();
+    app.wait_for("A so far — the word takes another stroke").unwrap();
+    assert_eq!(count(&app, "id:key-KeyC-hint"), 0);
+    assert_eq!(count(&app, "id:key-KeyS-hint"), 1);
+    app.press_key("s").unwrap();
+    app.wait_for("Lesson complete").unwrap();
+    assert!(app.shows("100%"), "no right answer was judged wrong");
+}
+
+#[test]
+fn learn_judges_a_wrong_stroke_at_once_even_if_it_starts_a_longer_entry() {
+    let dict = r#"{"A": "a", "K": "k", "O": "o", "O/K": "ok"}"#;
+    let mut app = start(&own_pack("learn-wrong", "Learn", dict, str::to_string));
+    app.press("id:start-lesson-0").unwrap();
+    app.wait_for("word 1 of 4").unwrap();
+    app.press_key("v").unwrap(); // O
+    app.wait_for("Not quite — that gave “o”").unwrap();
+    app.press_key("c").unwrap(); // A
+    app.wait_for("word 2 of 4").unwrap();
+}
+
+#[test]
+fn space_gives_up_on_a_half_written_word() {
+    let dict = r#"{"A": "a", "K": "k", "A/K": "joined"}"#;
+    let mut app = start(&own_pack("learn-space", "Learn", dict, str::to_string));
+    app.press("id:start-lesson-0").unwrap();
+    app.press_key("c").unwrap();
+    app.press_key("s").unwrap();
+    app.wait_for("word 3 of 3").unwrap();
+    app.press_key("c").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("Not quite — that gave “a”").unwrap();
+    assert!(!app.shows("A so far — the word takes another stroke"));
+}
+
+/// With hints off, a chord the dictionary cannot name is a miss like any other.
+#[test]
+fn an_unmatched_chord_reveals_the_hint() {
+    let dir = own_pack("learn-no-match", "Learn", r#"{"A": "a"}"#, str::to_string);
+    let settings = returning("Learn").replace("en-beginner", "own");
+    let settings = settings.replacen('{', r#"{"show_hints":false,"#, 1);
+    std::fs::write(dir.join("settings.json"), settings).unwrap();
+    let mut app = start(&dir);
+    app.press("id:start-lesson-0").unwrap();
+    app.wait_for("chord it — a hint appears if you miss").unwrap();
+    app.press_key("s").unwrap(); // K
+    app.wait_for("Not quite — that gave “K (no match)”").unwrap();
+    app.wait_for("1 try on this word").unwrap();
+    assert!(!app.shows("chord it — a hint appears if you miss"));
+}
+
+/// English with the number bar a Plover layout has, on the digit 1.
+fn number_bar(layout: &str) -> String {
+    layout
+        .replace("key = [", "key = [\n  { id = \"#\", letter = \"#\", bank = \"left\" },")
+        .replace("[map]", "[map]\nNum1 = \"#\"")
+}
+
+#[test]
+fn a_steno_key_on_the_number_row_is_taught_and_plays() {
+    let dict = r##"{"A": "a", "K": "k", "#": "number"}"##;
+    let mut app = start(&own_pack("learn-digit", "Learn", dict, number_bar));
+    app.press("id:start-lesson-0").unwrap();
+    for (word, key) in ["c", "s", "1"].into_iter().enumerate() {
+        app.wait_for(&format!("word {} of 3", word + 1)).unwrap();
+        app.press_key(key).unwrap();
+    }
+    app.wait_for("Lesson complete").unwrap();
+
+    app.press("Dictionary").unwrap();
+    app.wait_for("number").unwrap();
+    assert!(!app.shows("cannot be chorded"));
+}
+
+#[test]
+fn digits_are_text_in_a_field_even_when_they_chord() {
+    let dict = r##"{"#": "bar", "KAT": "route 11"}"##;
+    let dir = own_pack("lookup-digit", "Dictionary", dict, number_bar);
+    let mut app = start(&dir);
+    app.wait_for("bar").unwrap();
+    app.type_text("id:search", "11").unwrap();
+    app.wait_for_gone("text:bar", SETTLE).unwrap();
+    assert!(app.shows("route 11"));
+
+    let mut m = Model::new(boot(Paths::at(dir)));
+    m.navigate(crate::state::Screen::Practice);
+    m.typing = true;
+    assert!(!m.key("Digit1", "1", true, false));
+    assert!(m.held().is_empty());
+}
+
+#[test]
+fn a_digit_does_nothing_in_a_pack_that_does_not_map_it() {
+    let mut m = model("model-digit", "Practice");
+    m.key("KeyA", "a", true, false);
+    let held = m.held();
+    m.key("Digit1", "1", true, false);
+    m.key("Digit1", "1", false, false);
+    assert_eq!(m.held(), held, "the chord in progress is untouched");
+    m.key("KeyA", "a", false, false);
+    assert_eq!(m.practice.feed.len(), 1);
+}
+
+#[test]
+fn a_lesson_of_one_word_says_so() {
+    let dir = own_pack("learn-one", "Learn", r#"{"A": "a"}"#, str::to_string);
+    let mut app = start(&dir);
+    app.wait_for("id:start-lesson-0").unwrap();
+    assert!(app.screen().texts().iter().any(|t| t.ends_with("· 1 word")));
+}
+
+#[test]
+fn the_lesson_summary_counts_the_pack_in_use() {
+    // The chosen pack is gone, so another one is open.
+    let settings = returning("Learn").replace("en-beginner", "gone");
+    let mut app = start(&profile("learn-pack-gone", Some(&settings)));
+    app.press("id:start-lesson-0").unwrap();
+    while app.shows("Skip word") {
+        app.press("Skip word").unwrap();
+    }
+    let total = Curriculum::derive(&english()).len();
+    app.wait_for(&format!("1 of {total} lessons finished")).unwrap();
+}
+
+#[test]
+fn lookup_does_not_show_a_chord_that_cannot_be_played() {
+    // Holding K and T gives K-T, which this dictionary lacks.
+    let mut app = start(&own_pack("lookup-dead", "Dictionary", r#"{"KT": "kit"}"#, str::to_string));
+    app.wait_for("KT").unwrap();
+    app.press("text:kit").unwrap();
+    app.wait_for("id:chord").unwrap();
+    for key in ["KeyS", "KeyP"] {
+        assert_eq!(count(&app, &format!("id:key-{key}-hint")), 0, "{key} is outlined");
+    }
+    assert!(app.shows("cannot be chorded"));
+}
+
+#[test]
+fn settings_count_one_lesson_in_the_singular() {
+    for (done, text) in [(1, "1 lesson finished in this pack."), (2, "2 lessons finished in this pack.")] {
+        let progress = format!(r#"{{"progress":{{"en-beginner":{done}}},"#);
+        let settings = returning("Settings").replacen('{', &progress, 1);
+        let mut app = start(&profile("settings-count", Some(&settings)));
+        app.wait_for(text).unwrap();
+    }
+}
+
+#[test]
+fn settings_name_the_steno_keys_that_nothing_plays() {
+    // -F bound to a misspelt steno key, -Z to a key that does not exist, and
+    // -D to one that chords but is not drawn.
+    let dir = own_pack("settings-unbound", "Settings", "{}", |layout| {
+        layout
+            .replace(r#"KeyU = "-F""#, r#"KeyU = "F-""#)
+            .replace(r#"Quote = "-Z""#, r#"Qoute = "-Z""#)
+            .replace(r#"LeftBracket = "-D""#, r#"BackSlash = "-D""#)
+    });
+    let mut app = start(&dir);
+    app.wait_for("Not shown on the keyboard diagram: -D. They still chord — the diagram only draws the main letter block.")
+        .unwrap();
+    app.wait_for("No key plays: -F, -Z. Lessons leave out the words that need them; check [map] in the pack's layout.toml.")
+        .unwrap();
+}
+
 // --- the model, for what the driver's keyboard cannot play ----------------------
 
 fn model(name: &str, screen: &str) -> Model {

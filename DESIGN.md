@@ -69,10 +69,15 @@ screen. `steno-core` depends on nothing but `serde`.
 - **`reverse`** — `ReverseIndex`, the dictionary read backwards: text → the
   strokes that write it. A dictionary may spell the same text several ways, so
   it also picks a *best* one (fewest strokes, then fewest characters, then
-  alphabetical — the last tiebreak makes the choice independent of hash order).
+  alphabetical — the last tiebreak makes the choice independent of hash order)
+  among those the layout can play. An entry it cannot play is still listed in the
+  dictionary browser, marked, so that a slip in a `user.json` can be found.
   Backs the dictionary browser and every stroke hint.
 - **`lesson`** — `Curriculum::derive` generates a progression from a pack alone,
-  and `Drill` runs one. See [Generated curricula](#generated-curricula).
+  and `Drill` runs one, judging each stroke itself. The translator's greedy
+  match would hold a right answer back whenever it also starts a longer entry,
+  and join it to the next one; a drill knows which word it is waiting for. See
+  [Generated curricula](#generated-curricula).
 - **`stats`** — `SessionStats`: WPM and accuracy. Clock-free; the caller supplies
   elapsed milliseconds, which keeps `std::time` out of the core and lets tests
   assert exact rates instead of sleeping.
@@ -201,7 +206,7 @@ marked wrong.
 
 ## Testing
 
-`steno-core` has 104 unit tests covering hyphenation, stroke parsing and its
+`steno-core` has 117 unit tests covering hyphenation, stroke parsing and its
 round-trip against rendering, chord accumulation (including
 staggered/duplicate/reset), greedy multi-stroke translation, pack
 parsing/errors/overlays, reverse-index ranking and tie-breaking, curriculum
@@ -210,15 +215,16 @@ recognising superseded shipped files, plus 44 integration tests: 36 for the
 formatter in `tests/format.rs`, including undo replayed over multi-byte text and
 unspaced languages, seven in `tests/bare_characters.rs` for dictionaries that
 spell with bare characters, and one in `tests/format_memory.rs` that counts
-allocations to keep undo history linear. The `steno-app` layer adds 71: one
+allocations to keep undo history linear. The `steno-app` layer adds 85: one
 headless test per screen and for the keyboard view, chords, formatted output in
-English and Japanese, text fields, and file problems (12, through
-`nsh_testing::Headless` and the model), packs that spell with bare characters
-(6), damaged, missing and unwritable files (23), settings migration, progress
-tracking and refreshing shipped packs (5), the embedded font's coverage of the
-shipped packs (2), the keyboard drawing (2), theme colour blending (1), physical
-key mapping (3), the suppression policy (7), and what the user is told when capture
-fails (10, on a fake capture). They need no display and run in about a second.
+English and Japanese, text fields, file problems, and drills and lookup in packs
+other than the shipped ones (24, through `nsh_testing::Headless` and the model),
+packs that spell with bare characters (6), damaged, missing and unwritable files
+(23), settings migration, progress tracking and refreshing shipped packs (5), the
+embedded font's coverage of the shipped packs (2), the keyboard drawing (2),
+theme colour blending (1), physical key mapping (5), the suppression policy (7),
+and what the user is told when capture fails (10, on a fake capture). They need
+no display and run in about two seconds.
 
 Two invariants are asserted against the shipped packs specifically:
 

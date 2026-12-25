@@ -263,7 +263,8 @@ fn physical_label(name: &str) -> &str {
 
 /// Steno keys this pack defines that the drawing has nowhere to put — a pack
 /// may bind a key the geometry doesn't include. Surfaced rather than silently
-/// omitted, so a user debugging their own layout can see it.
+/// omitted, so a user debugging their own layout can see it. This includes keys
+/// that nothing plays, which have no place on any drawing.
 pub fn unrendered_keys(layout: &Layout) -> Vec<&StenoKey> {
     let drawn: HashSet<&str> = ROWS.iter().flat_map(|r| r.keys.iter().copied()).collect();
     layout

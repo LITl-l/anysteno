@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 use steno_core::Entry;
 
 use super::theme::{blend, font, Theme, RADIUS, SPACE_MD, SPACE_SM};
-use super::{button, card, heading, keyboard, label, mono, muted, row, space, Store};
+use super::{button, card, heading, keyboard, label, mono, muted, row, small, space, Store};
 
 /// Results shown at once. The browser is for looking things up, not for
 /// scrolling a whole Plover dictionary.
@@ -102,12 +102,23 @@ fn chord_card(store: Store, t: &Theme, entry: Entry) -> View {
     }
     let mut c = card(t).test_id("chord").child(strokes);
     if entry.strokes.len() > 1 {
-        c = c.child(muted(t, "two strokes, chorded one after the other"));
+        c = c.child(muted(
+            t,
+            &format!("{} strokes, chorded one after the other", entry.strokes.len()),
+        ));
+    }
+    if !entry.chordable {
+        c = c.child(small(
+            t,
+            "This entry can never be written: a stroke is not spelt the way this layout \
+             writes it, needs a key that nothing plays, or is the undo stroke.",
+            t.err,
+        ));
     }
     // Only the first stroke can be shown as a chord: later strokes are
     // separate presses, and lighting them all up would depict a chord that
     // must never be pressed.
-    let first = entry.strokes.first().cloned();
+    let first = entry.strokes.first().filter(|_| entry.chordable).cloned();
     view()
         .child(c.child(keyboard::live(store, 2.0 * SPACE_MD + 2.0, move |m| {
             let ids = first
@@ -139,6 +150,7 @@ fn result_list(store: Store, t: &Theme, results: Vec<(Entry, bool)>) -> View {
             t.panel
         };
         let raised = t.raised;
+        let chordable = entry.chordable;
         // Two columns with a fixed-width word column: padding the word with
         // spaces only lines up in a monospace font, which a bare system may
         // not resolve.
@@ -154,6 +166,9 @@ fn result_list(store: Store, t: &Theme, results: Vec<(Entry, bool)>) -> View {
             .on_press(move || store.write(|m| m.select_entry(entry.clone())))
             .child(view().w(px(150.0)).flex_shrink_0().child(word))
             .child(key);
+        if !chordable {
+            item = item.child(view().px(px(8.0)).child(small(t, "cannot be chorded", t.err)));
+        }
         if !selected {
             item = item.hover(move |s| s.bg(rgb(raised)));
         }

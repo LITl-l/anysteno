@@ -8,7 +8,9 @@
 use std::time::Instant;
 
 use nsh_core::prelude::*;
-use steno_core::{Curriculum, Drill, DrillOutcome, SessionStats};
+use steno_core::{
+    Answer, Curriculum, Drill, DrillOutcome, Pack, ReverseIndex, SessionStats, Translation,
+};
 
 use super::theme::{font, Theme, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
 use super::{
@@ -72,6 +74,33 @@ impl LearnState {
         false
     }
 
+    /// Judge a word that was left half written, as Space asks for.
+    pub fn settle(&mut self, pack: &Pack) {
+        if let Some(answer) = self.drill.as_mut().and_then(|d| d.settle(&pack.dict)) {
+            self.record(answer);
+        }
+    }
+
+    fn record(&mut self, answer: Answer) {
+        let wrote: Vec<String> = answer
+            .wrote
+            .iter()
+            .map(|t| match t {
+                Translation::Text { text, .. } => crate::app::shown(text),
+                // Show what was chorded so the learner can see the miss.
+                Translation::NoMatch { stroke } => format!("{stroke} (no match)"),
+            })
+            .collect();
+        let wrote = wrote.join(" ");
+        let correct = answer.outcome == DrillOutcome::Correct;
+        self.stats.record_item(&wrote, correct);
+        self.feedback = Some(if correct {
+            Feedback::Correct
+        } else {
+            Feedback::Wrong { got: wrote }
+        });
+    }
+
     pub fn is_drilling(&self) -> bool {
         self.drill.is_some() && !self.completed
     }
@@ -104,50 +133,42 @@ impl LearnState {
 pub fn handle_events(
     state: &mut LearnState,
     events: &[StenoEvent],
-    pack_code: &str,
+    pack: &Pack,
+    index: &ReverseIndex,
     settings: &mut Settings,
 ) -> bool {
-    let Some(drill) = state.drill.as_mut() else {
-        return false;
-    };
     let mut settings_changed = false;
 
     for event in events {
+        let Some(drill) = state.drill.as_mut() else {
+            return false;
+        };
         match event {
-            StenoEvent::Stroke(_) => {
+            StenoEvent::Stroke(stroke) => {
                 state.started.get_or_insert_with(Instant::now);
                 state.stats.record_stroke();
-            }
-            StenoEvent::Text(translation) => {
-                let Some(outcome) = drill.submit(translation) else {
-                    continue;
-                };
-                let text = &crate::app::shown(translation);
-                match outcome {
-                    DrillOutcome::Correct => {
-                        state.stats.record_item(text, true);
-                        state.feedback = Some(Feedback::Correct);
-                    }
-                    DrillOutcome::Wrong => {
-                        state.stats.record_item(text, false);
-                        state.feedback = Some(Feedback::Wrong { got: text.clone() });
-                    }
+                if *stroke == pack.undo_stroke {
+                    continue; // the `Undo` that follows deals with it
                 }
-                if drill.is_complete() && !state.completed {
+                let answer = drill.stroke(&pack.dict, index, stroke);
+                let complete = drill.is_complete();
+                match answer {
+                    Some(answer) => state.record(answer),
+                    None => state.feedback = None,
+                }
+                if complete && !state.completed {
                     state.completed = true;
-                    settings.mark_lesson_done(pack_code, state.lesson_index);
+                    settings.mark_lesson_done(&pack.code, state.lesson_index);
                     settings_changed = true;
                 }
             }
-            // An unmatched chord is a wrong answer the dictionary couldn't even
-            // name. Show what was chorded so the learner can see the miss.
-            StenoEvent::NoMatch(stroke) => {
-                state.stats.record_item("", false);
-                state.feedback = Some(Feedback::Wrong {
-                    got: format!("{stroke} (no match)"),
-                });
+            // What the engine made of the strokes, which the drill has already
+            // judged one by one.
+            StenoEvent::Text(_) | StenoEvent::NoMatch(_) => {}
+            StenoEvent::Undo => {
+                drill.take_back();
+                state.feedback = None;
             }
-            StenoEvent::Undo => state.feedback = None,
         }
     }
 
@@ -177,6 +198,7 @@ struct DrillPage {
     attempts: usize,
     current: String,
     targets: Vec<String>,
+    waiting: Vec<String>,
     hint_visible: bool,
     feedback: Option<Feedback>,
     stats: SessionStats,
@@ -202,7 +224,7 @@ fn page(m: &Model) -> Page {
     }
     if state.completed {
         return Page::Summary {
-            done: m.settings.lessons_done(&m.settings.pack_code).min(curriculum.len()),
+            done: m.settings.lessons_done(&pack.code).min(curriculum.len()),
             total: curriculum.len(),
             stats: state.stats.clone(),
             has_next: state.lesson_index + 1 < curriculum.len(),
@@ -219,6 +241,7 @@ fn page(m: &Model) -> Page {
             attempts: drill.attempts_on_current(),
             current: drill.current().map(|i| i.text.clone()).unwrap_or_default(),
             targets: state.target_strokes(),
+            waiting: drill.waiting().to_vec(),
             hint_visible: state.hint_visible(&m.settings),
             feedback: state.feedback.clone(),
             stats: state.stats.clone(),
@@ -238,9 +261,9 @@ fn page(m: &Model) -> Page {
                     index: lesson.index,
                     title: lesson.title(),
                     subtitle: if lesson.is_review() {
-                        format!("{} words to consolidate", lesson.len())
+                        format!("{} to consolidate", words(lesson.len()))
                     } else {
-                        format!("new keys {} · {} words", lesson.keys_label(), lesson.len())
+                        format!("new keys {} · {}", lesson.keys_label(), words(lesson.len()))
                     },
                     done: is_done,
                     next: lesson.index == next && !is_done,
@@ -335,22 +358,30 @@ fn drill_view(store: Store, t: &Theme, d: DrillPage) -> View {
             prompt = prompt.child(keyboard::stroke_label(t, &layout, stroke));
         }
         if d.targets.len() > 1 {
-            prompt = prompt.child(muted(t, "two strokes, one after the other"));
+            prompt = prompt.child(muted(
+                t,
+                &format!("{} strokes, one after the other", d.targets.len()),
+            ));
         }
     } else {
         prompt = prompt.child(muted(t, "chord it — a hint appears if you miss"));
     }
 
-    // The keyboard only hints the *first* stroke: highlighting a two-stroke
+    // The keyboard only hints the *next* stroke: highlighting a two-stroke
     // word's keys at once would show a chord that must never be pressed
     // together.
-    let first = if d.hint_visible {
-        d.targets.first().cloned()
+    let played = if d.targets.starts_with(&d.waiting) {
+        d.waiting.len()
+    } else {
+        0 // another spelling than the hint's, so the hint starts over
+    };
+    let next = if d.hint_visible {
+        d.targets.get(played).cloned()
     } else {
         None
     };
     let board = keyboard::live(store, 0.0, move |m| {
-        let ids = first
+        let ids = next
             .as_ref()
             .and_then(|s| steno_core::parse_stroke(m.pack().layout.order(), s))
             .unwrap_or_default();
@@ -367,8 +398,16 @@ fn drill_view(store: Store, t: &Theme, d: DrillPage) -> View {
             font::BODY,
             t.err,
         )),
-        None => feedback.child(muted(t, "chord the word above")),
+        None if d.waiting.is_empty() => feedback.child(muted(t, "chord the word above")),
+        None => feedback,
     };
+    if !d.waiting.is_empty() {
+        feedback = feedback.child(label(
+            &format!("{} so far — the word takes another stroke", d.waiting.join("/")),
+            font::BODY,
+            t.mid,
+        ));
+    }
     if d.attempts > 0 {
         let plural = if d.attempts == 1 { "try" } else { "tries" };
         feedback = feedback.child(muted(t, &format!("{} {plural} on this word", d.attempts)));
@@ -470,10 +509,17 @@ fn empty_state(t: &Theme, pack: &str, entries: usize) -> View {
         .child(muted(
             t,
             &format!(
-                "“{pack}” has {entries} dictionary entries that this layout can chord. Add entries \
+                "“{pack}” has {entries} dictionary entries, and none that can be drilled. Add entries \
                  to its dict.json or user.json and restart to generate lessons."
             ),
         ))
+}
+
+fn words(n: usize) -> String {
+    match n {
+        1 => "1 word".to_string(),
+        n => format!("{n} words"),
+    }
 }
 
 fn fmt_wpm(stats: &SessionStats) -> String {

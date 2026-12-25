@@ -13,7 +13,7 @@ pub fn rdev_key_name(key: rdev::Key) -> String {
 }
 
 /// Layout name for an nsh key event, or `None` for keys anysteno never chords.
-/// Only the keys used by the shipped layouts are mapped; extend as needed.
+/// Only the main block and the number row are mapped; extend as needed.
 ///
 /// `code` is the physical key in the DOM's `KeyboardEvent.code` spelling,
 /// which every nsh desktop backend reports. It is what chording must use: a
@@ -27,6 +27,21 @@ pub fn nsh_key_name(code: &str, key: &str) -> Option<&'static str> {
     } else {
         physical_key_name(code)
     }
+}
+
+/// Whether `name` is one [`nsh_key_name`] can return, so that a layout using it
+/// can be played in anysteno's own window.
+pub fn is_layout_name(name: &str) -> bool {
+    let digit = name.strip_prefix("Num").map(|n| format!("Digit{n}"));
+    let code = match name {
+        "SemiColon" => "Semicolon",
+        "LeftBracket" => "BracketLeft",
+        "RightBracket" => "BracketRight",
+        "BackSlash" => "Backslash",
+        "Dot" => "Period",
+        same => digit.as_deref().unwrap_or(same),
+    };
+    physical_key_name(code) == Some(name)
 }
 
 fn physical_key_name(code: &str) -> Option<&'static str> {
@@ -66,6 +81,17 @@ fn physical_key_name(code: &str) -> Option<&'static str> {
         "Period" => "Dot",
         "Slash" => "Slash",
         "Minus" => "Minus",
+        "Equal" => "Equal",
+        "Digit1" => "Num1",
+        "Digit2" => "Num2",
+        "Digit3" => "Num3",
+        "Digit4" => "Num4",
+        "Digit5" => "Num5",
+        "Digit6" => "Num6",
+        "Digit7" => "Num7",
+        "Digit8" => "Num8",
+        "Digit9" => "Num9",
+        "Digit0" => "Num0",
         _ => return None,
     })
 }
@@ -93,6 +119,17 @@ fn logical_key_name(key: &str) -> Option<&'static str> {
         '.' | '>' => "Dot",
         '/' | '?' => "Slash",
         '-' | '_' => "Minus",
+        '=' | '+' => "Equal",
+        '1' | '!' => "Num1",
+        '2' | '@' => "Num2",
+        '3' | '#' => "Num3",
+        '4' | '$' => "Num4",
+        '5' | '%' => "Num5",
+        '6' | '^' => "Num6",
+        '7' | '&' => "Num7",
+        '8' | '*' => "Num8",
+        '9' | '(' => "Num9",
+        '0' | ')' => "Num0",
         _ => return None,
     })
 }
@@ -121,6 +158,44 @@ mod tests {
         assert_eq!(nsh_key_name("", "S"), Some("KeyS"));
         assert_eq!(nsh_key_name("", ";"), Some("SemiColon"));
         assert_eq!(nsh_key_name("", "Enter"), None);
+    }
+
+    /// A layout has to mean the same keys in both modes.
+    #[test]
+    fn the_number_row_has_the_names_global_capture_reports() {
+        use rdev::Key::*;
+        let row = [
+            (Num1, "Digit1", "1!"),
+            (Num2, "Digit2", "2@"),
+            (Num3, "Digit3", "3#"),
+            (Num4, "Digit4", "4$"),
+            (Num5, "Digit5", "5%"),
+            (Num6, "Digit6", "6^"),
+            (Num7, "Digit7", "7&"),
+            (Num8, "Digit8", "8*"),
+            (Num9, "Digit9", "9("),
+            (Num0, "Digit0", "0)"),
+            (Minus, "Minus", "-_"),
+            (Equal, "Equal", "=+"),
+        ];
+        for (key, code, printed) in row {
+            let name = rdev_key_name(key);
+            assert_eq!(nsh_key_name(code, ""), Some(name.as_str()));
+            for c in printed.chars() {
+                assert_eq!(nsh_key_name("", &c.to_string()), Some(name.as_str()), "{c}");
+            }
+            assert!(is_layout_name(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_name_a_key_can_have_is_a_layout_name() {
+        for c in ('!'..='~').map(String::from) {
+            assert!(nsh_key_name("", &c).is_none_or(is_layout_name), "{c}");
+        }
+        for name in ["Semicolon", "KeyÉ", "Qoute", "Digit1", "Num", "Num10", ""] {
+            assert!(!is_layout_name(name), "{name:?}");
+        }
     }
 
     #[test]

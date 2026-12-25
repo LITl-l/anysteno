@@ -240,7 +240,7 @@ for the full design.
 ## Development
 
 ```sh
-nix-shell --run 'cargo test'      # 219 tests: 148 in steno-core, 71 in steno-app
+nix-shell --run 'cargo test'      # 246 tests: 161 in steno-core, 85 in steno-app
 nix-shell --run 'cargo clippy --all-targets'
 
 # The build without the key-suppressing backend is supported too, so it is
