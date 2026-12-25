@@ -26,7 +26,7 @@ is identical on every OS.
 └──────────────────────────────────────────────────────────┘
 ```
 
-Only `capture` and `inject` touch the OS keyboard; only `app` touches the
+Only `capture`, `devices` and `inject` touch the OS keyboard; only `app` touches the
 screen. `steno-core` depends on nothing but `serde`.
 
 ## Core modules
@@ -177,6 +177,19 @@ marked wrong.
   after that, or end without an error, so the capture is polled for as long as
   the user is in system-wide mode; a capture thread that has ended counts as a
   failure whether or not it gave a reason.
+- **A grab that worked is started again when it ends.** rdev 0.5.3 opens every
+  device that is plugged in at once, before udev has made it readable, and ends
+  the grab over the error; stopping and continuing the process ends it as well.
+  One thread runs every attempt, so two grabs never compete, and the attempts
+  are few, with growing pauses, before anysteno falls back to observing and says
+  so. A grab refused at the start is not retried: that is a missing permission.
+  Keys pressed during the pause, about half a second, reach the other
+  application as they are.
+- **Capture starts with no key down.** On Linux a grab takes the keyboard away
+  from the display server, which then never hears that a held key was let go and
+  repeats it for ever. The kernel is asked which keys are down, and the grab
+  waits for none. A key pressed in the instant between is let go through the X
+  server's test keyboard when it comes up.
 - **Extensibility via files, not plugins.** A language is a folder; adding one
   never recompiles the binary. This satisfies "extend itself" and "user
   customizable dictionary" with one mechanism.
@@ -275,8 +288,8 @@ The OS bindings themselves: `rdev::grab` cannot run without `/dev/input`, and
 enigo's Wayland backend needs a live compositor session. Those paths are
 exercised only by running anysteno on a real desktop. What *is* covered is
 everything around them — the policy that decides what to consume, the fallback
-when a backend fails, and that the failure reaches the screen. The advice given
-for each grab error is not.
+when a backend fails, when a grab is restarted, and that the failure reaches the
+screen. The advice given for each grab error is covered for macOS only.
 
 ## Build
 

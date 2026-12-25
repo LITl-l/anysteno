@@ -202,6 +202,10 @@ fn destination(store: Store, t: &Theme, current: Mode) -> View {
 fn suppression_note(t: &Theme, status: &Status) -> Text {
     let (text, colour) = match status {
         Status::NotStarted => ("Starting global capture…".to_string(), t.muted),
+        Status::KeysHeld => (
+            "Let go of all keys to start — one held down now would get stuck.".to_string(),
+            t.mid,
+        ),
         Status::Suppressing => (
             "Raw keys are held back — the other app sees only the translation.".to_string(),
             t.ok,

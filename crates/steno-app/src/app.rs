@@ -637,7 +637,9 @@ impl Model {
         if let Some(c) = self.capture.as_mut() {
             c.poll();
             let message = match c.status() {
-                capture::Status::NotStarted | capture::Status::Suppressing => None,
+                capture::Status::NotStarted
+                | capture::Status::KeysHeld
+                | capture::Status::Suppressing => None,
                 capture::Status::Observing(reason) => {
                     Some(format!("keys are not suppressed: {reason}"))
                 }

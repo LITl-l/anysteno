@@ -33,6 +33,10 @@ pub struct Verdict {
     /// The application is about to act on a new key press.
     pub app_acts: bool,
     pub report: Option<Captured>,
+    /// This key-up belongs to a press from before the capture began. The
+    /// display server saw that press on the device the grab has taken away
+    /// since, so passing the key-up on does not reach it.
+    pub stuck: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +45,8 @@ enum Route {
     Chord,
     /// Taken for a chord that has been voided since.
     Void,
+    /// Down since before the capture began, so the application has it.
+    Before,
 }
 
 /// Follows every key that is down.
@@ -50,6 +56,11 @@ pub struct Router {
 }
 
 impl Router {
+    /// A key that was already down when the capture began.
+    pub fn already_down(&mut self, name: &str) {
+        self.down.insert(name.to_string(), Route::Before);
+    }
+
     /// Route one event. `chords` is whether the key is one the active pack
     /// chords, and only matters for a key that was not down already.
     pub fn key(&mut self, name: &str, pressed: bool, chords: bool) -> Verdict {
@@ -60,7 +71,7 @@ impl Router {
             // Auto-repeat, which must not turn a shortcut's key into a chord
             // key once the modifier is let go.
             return Verdict {
-                take: route != Route::App,
+                take: matches!(route, Route::Chord | Route::Void),
                 ..Verdict::default()
             };
         }
@@ -75,12 +86,13 @@ impl Router {
         let report = match route {
             Route::Chord => Some(Captured::Down(name.to_string())),
             Route::App if is_modifier(name) && self.void_chord() => Some(Captured::Voided),
-            Route::App | Route::Void => None,
+            Route::App | Route::Void | Route::Before => None,
         };
         Verdict {
             take: route != Route::App,
             app_acts: route == Route::App,
             report,
+            stuck: false,
         }
     }
 
@@ -95,9 +107,11 @@ impl Router {
                 take: true,
                 ..Verdict::default()
             },
-            // A key that went down before the capture began is the
-            // application's.
-            Some(Route::App) | None => Verdict::default(),
+            Some(Route::App) => Verdict::default(),
+            Some(Route::Before) | None => Verdict {
+                stuck: true,
+                ..Verdict::default()
+            },
         }
     }
 
@@ -261,8 +275,20 @@ mod tests {
     }
 
     #[test]
-    fn a_key_up_without_a_key_down_is_passed_on() {
-        assert_eq!(played("-C"), ("-C".to_string(), vec![]));
+    fn a_key_up_without_a_key_down_is_passed_on_as_stuck() {
+        let verdict = Router::default().key("KeyC", false, true);
+        assert!(!verdict.take && verdict.stuck);
+    }
+
+    #[test]
+    fn a_modifier_down_since_before_the_capture_counts_until_it_comes_up() {
+        let mut router = Router::default();
+        router.already_down("ControlLeft");
+        assert!(!router.key("KeyC", true, true).take);
+        assert!(!router.key("KeyC", false, true).take);
+        assert!(router.modifier_held());
+        assert!(router.key("ControlLeft", false, false).stuck);
+        assert!(router.key("KeyC", true, true).take);
     }
 
     /// Any sequence of events, with keys pressed again and again while down.
