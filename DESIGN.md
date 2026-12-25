@@ -190,9 +190,11 @@ marked wrong.
 round-trip against rendering, chord accumulation (including
 staggered/duplicate/reset), greedy multi-stroke translation, pack
 parsing/errors/overlays, reverse-index ranking and tie-breaking, curriculum
-generation against both shipped packs, drill state, statistics, and recognising superseded shipped files, plus 35
-integration tests for the formatter (`tests/format.rs`), including undo replayed
-over multi-byte text and unspaced languages. The `steno-app` layer adds 31: one
+generation against both shipped packs, drill state, statistics, and recognising superseded shipped files, plus 37
+integration tests for the formatter: 36 in `tests/format.rs`, including undo
+replayed over multi-byte text and unspaced languages, and one in
+`tests/format_memory.rs` that counts allocations to keep undo history
+linear. The `steno-app` layer adds 31: one
 headless test per screen and for the keyboard view, chords, formatted output in
 English and Japanese, and text fields (11, through `nsh_testing::Headless` and
 the model), settings migration, progress tracking and refreshing shipped packs
