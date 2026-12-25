@@ -516,11 +516,7 @@ impl Model {
         let Some(injector) = self.injector.as_mut() else {
             return;
         };
-        let mut result = injector.backspace(delta.backspaces);
-        if result.is_ok() && !delta.text.is_empty() {
-            result = injector.text(&delta.text);
-        }
-        if let Err(e) = result {
+        if let Err(e) = injector.send(delta) {
             self.status = e.to_string();
         }
     }

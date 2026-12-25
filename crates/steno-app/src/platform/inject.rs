@@ -1,37 +1,124 @@
 //! Text injection into the focused application (system-wide mode).
 //!
-//! Wraps `enigo` so the rest of the app deals only in "type this text" /
-//! "delete N characters". Construction can fail (e.g. missing macOS
-//! Accessibility permission or no display); callers surface that instead of
-//! crashing.
+//! Wraps `enigo` so the rest of the app deals only in formatter edits.
+//! Construction can fail (e.g. missing macOS Accessibility permission or no
+//! display); callers surface that instead of crashing.
 
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+use steno_core::Output;
+
+/// One key press as the focused application should see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    Char(char),
+    Return,
+    Tab,
+    Backspace,
+}
+
+/// Performs one [`Press`]. A closure so that tests can type into a string
+/// instead of whatever has the focus on the machine that runs them.
+type Keys = Box<dyn FnMut(Press) -> anyhow::Result<()>>;
 
 pub struct Injector {
-    enigo: Enigo,
+    keys: Keys,
 }
 
 impl Injector {
     pub fn new() -> anyhow::Result<Self> {
-        let enigo = Enigo::new(&Settings::default())
+        let mut enigo = Enigo::new(&Settings::default())
             .map_err(|e| anyhow::anyhow!("cannot access keyboard output: {e}"))?;
-        Ok(Self { enigo })
+        Ok(Self::with_keys(Box::new(move |press| {
+            perform(&mut enigo, press)
+        })))
     }
 
-    /// Type a string into the focused application.
-    pub fn text(&mut self, text: &str) -> anyhow::Result<()> {
-        self.enigo
-            .text(text)
-            .map_err(|e| anyhow::anyhow!("injection failed: {e}"))
+    pub fn with_keys(keys: Keys) -> Self {
+        Self { keys }
     }
 
-    /// Delete `count` characters with backspaces (for undo).
-    pub fn backspace(&mut self, count: usize) -> anyhow::Result<()> {
-        for _ in 0..count {
-            self.enigo
-                .key(Key::Backspace, Direction::Click)
-                .map_err(|e| anyhow::anyhow!("backspace failed: {e}"))?;
+    /// Make the focused application follow a formatter edit.
+    pub fn send(&mut self, edit: &Output) -> anyhow::Result<()> {
+        for press in presses(edit) {
+            (self.keys)(press)?;
         }
         Ok(())
+    }
+}
+
+/// The key presses that perform `edit`.
+fn presses(edit: &Output) -> impl Iterator<Item = Press> + '_ {
+    let typed = edit.text.chars().map(|c| match c {
+        // As characters these become keysyms such as Linefeed, which no
+        // keyboard has and GTK ignores.
+        '\n' => Press::Return,
+        '\t' => Press::Tab,
+        c => Press::Char(c),
+    });
+    std::iter::repeat_n(Press::Backspace, edit.backspaces).chain(typed)
+}
+
+fn perform(enigo: &mut Enigo, press: Press) -> anyhow::Result<()> {
+    let result = match press {
+        Press::Char(c) => {
+            #[cfg(target_os = "linux")]
+            enigo.set_delay(key_delay_ms(c));
+            enigo.text(c.encode_utf8(&mut [0; 4]))
+        }
+        Press::Return => enigo.key(Key::Return, Direction::Click),
+        Press::Tab => enigo.key(Key::Tab, Direction::Click),
+        Press::Backspace => enigo.key(Key::Backspace, Direction::Click),
+    };
+    result.map_err(|e| anyhow::anyhow!("injection failed: {e}"))
+}
+
+/// Milliseconds one character takes on X11.
+///
+/// libxdo types a character the keyboard layout lacks by binding it to a spare
+/// key and taking the binding away after half this time. An application that
+/// looks the key up later than that sees nothing, or the next character.
+#[cfg(target_os = "linux")]
+fn key_delay_ms(c: char) -> u32 {
+    if c.is_ascii() {
+        12
+    } else {
+        60
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(backspaces: usize, text: &str) -> Output {
+        Output {
+            backspaces,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn newline_and_tab_are_typed_as_the_keys_that_make_them() {
+        assert_eq!(
+            presses(&edit(1, "a\n\tb")).collect::<Vec<_>>(),
+            [
+                Press::Backspace,
+                Press::Char('a'),
+                Press::Return,
+                Press::Tab,
+                Press::Char('b'),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_characters_a_layout_may_lack_are_typed_slowly() {
+        for c in [' ', 'a', 'Z', '7', '~'] {
+            assert_eq!(key_delay_ms(c), 12, "{c:?}");
+        }
+        for c in ['é', 'か', '漢'] {
+            assert!(key_delay_ms(c) > 12, "{c:?}");
+        }
     }
 }
