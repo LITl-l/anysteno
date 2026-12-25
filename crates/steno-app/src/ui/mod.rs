@@ -469,7 +469,7 @@ pub fn button(t: &Theme, s: &str, on_press: impl Fn() + 'static) -> View {
         .border_color(rgb(t.border))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(raised)))
-        .on_press(move || on_press())
+        .on_press(on_press)
         .child(label(s, font::BODY, t.text))
 }
 
@@ -489,7 +489,7 @@ pub fn selectable(t: &Theme, selected: bool, s: &str, on_press: impl Fn() + 'sta
         .rounded(px(RADIUS))
         .bg(rgb(fill))
         .cursor_pointer()
-        .on_press(move || on_press())
+        .on_press(on_press)
         .child(label(s, font::BODY, colour));
     if selected {
         v

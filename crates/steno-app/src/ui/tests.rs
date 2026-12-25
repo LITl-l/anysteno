@@ -8,7 +8,7 @@
 //! highlighting are covered against the model below.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -54,11 +54,11 @@ fn returning(screen: &str) -> String {
     )
 }
 
-fn start(dir: &PathBuf) -> Headless {
+fn start(dir: &Path) -> Headless {
     start_at(dir, 980.0, 760.0)
 }
 
-fn start_at(dir: &PathBuf, width: f32, height: f32) -> Headless {
+fn start_at(dir: &Path, width: f32, height: f32) -> Headless {
     let root = super::root(dir.to_string_lossy().into_owned());
     start_root(root, width, height)
 }
@@ -73,8 +73,8 @@ fn start_root(root: Root, width: f32, height: f32) -> Headless {
     app
 }
 
-fn saved(dir: &PathBuf) -> Settings {
-    Paths::at(dir.clone()).load_settings().settings
+fn saved(dir: &Path) -> Settings {
+    Paths::at(dir.to_path_buf()).load_settings().settings
 }
 
 fn english() -> Pack {

@@ -4,10 +4,6 @@
 
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
-# Any warning fails `lint`, except these two lints: main still has two cases of
-# each, so they are only shown. Remove a flag once its cases are fixed.
-clippy_flags := "-D warnings --force-warn clippy::redundant_closure --force-warn clippy::ptr_arg"
-
 adapter := justfile_directory() / "target/debug/examples/trs_adapter"
 
 # List the recipes
@@ -32,8 +28,8 @@ test:
 
 # Run clippy on all targets, with and without the `suppress` feature
 lint:
-    cargo clippy --workspace --all-targets -- {{ clippy_flags }}
-    cargo clippy -p steno-app --no-default-features --all-targets -- {{ clippy_flags }}
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p steno-app --no-default-features --all-targets -- -D warnings
 
 # Lint and test in debug mode: run this before pushing
 check: lint test
