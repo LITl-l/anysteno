@@ -152,6 +152,8 @@ you last did something there yourself: pressed any other key, clicked, or
 switched windows. It works by sending backspaces, which would otherwise delete
 your own text. anysteno cannot notice a tap on a touchpad or touchscreen, a window
 that takes the focus by itself, or the extra keys of ISO and Japanese keyboards.
+A stroke that still waits for a longer entry can always be taken back, because
+nothing has been typed for it yet.
 
 ## Adding or customising a language
 
@@ -253,7 +255,7 @@ for the full design.
 your own Rust toolchain, install `just` yourself; the recipes are the same.
 
 ```sh
-nix-shell --run 'cargo test'      # 312 tests: 162 in steno-core, 150 in steno-app
+nix-shell --run 'cargo test'      # 320 tests: 165 in steno-core, 155 in steno-app
 nix-shell --run 'cargo clippy --all-targets'
 
 # The build without the key-suppressing backend is supported too, so it is

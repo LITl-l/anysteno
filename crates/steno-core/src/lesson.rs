@@ -395,8 +395,13 @@ impl Drill {
         (!played.is_empty()).then(|| self.miss(dict, &played))
     }
 
-    /// Forget the strokes being waited on, as the pack's undo stroke does.
+    /// Forget the last stroke being waited on, as the pack's undo stroke does.
     pub fn take_back(&mut self) {
+        self.waiting.pop();
+    }
+
+    /// Forget every stroke being waited on, without judging the word.
+    pub fn abandon_word(&mut self) {
         self.waiting.clear();
     }
 
@@ -891,6 +896,22 @@ mod tests {
         d.stroke(&pack.dict, &index, "KAT");
         assert!(d.settle(&pack.dict).is_some());
         assert_eq!(d.attempts_on_current(), 2);
+    }
+
+    #[test]
+    fn take_back_removes_one_waiting_stroke_at_a_time() {
+        let pack = english_with(CATS);
+        let index = ReverseIndex::build(&pack.dict, &pack.layout, &pack.undo_stroke);
+        let mut d = Drill::new(&lesson(&["catkins"]));
+        for _ in 0..2 {
+            assert_eq!(d.stroke(&pack.dict, &index, "KAT"), None);
+        }
+        d.take_back();
+        assert_eq!(d.waiting(), ["KAT"]);
+        d.take_back();
+        d.take_back();
+        assert!(d.waiting().is_empty());
+        assert_eq!(d.attempts_on_current(), 0, "undo is no answer");
     }
 
     #[test]

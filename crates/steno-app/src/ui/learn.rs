@@ -84,7 +84,7 @@ impl LearnState {
     /// Forget the strokes of a word that needs more of them, without judging it.
     pub fn abandon_word(&mut self) {
         if let Some(drill) = self.drill.as_mut() {
-            drill.take_back();
+            drill.abandon_word();
         }
     }
 
@@ -172,7 +172,8 @@ pub fn handle_events(
             // What the engine made of the strokes, which the drill has already
             // judged one by one.
             StenoEvent::Text(_) | StenoEvent::NoMatch(_) => {}
-            StenoEvent::Undo => {
+            // The strokes that wait here are the drill's own, not the engine's.
+            StenoEvent::Undo(_) => {
                 drill.take_back();
                 state.feedback = None;
             }

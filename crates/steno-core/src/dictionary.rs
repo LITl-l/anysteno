@@ -123,6 +123,11 @@ impl Translator {
         &self.buffer
     }
 
+    /// Drop the last stroke still pending. Returns whether there was one.
+    pub fn take_back(&mut self) -> bool {
+        self.buffer.pop().is_some()
+    }
+
     pub fn clear(&mut self) {
         self.buffer.clear();
     }
@@ -281,6 +286,18 @@ mod tests {
             tr.flush(&d),
             vec![Translation::NoMatch { stroke: "KA".into() }]
         );
+    }
+
+    #[test]
+    fn a_stroke_taken_back_leaves_the_others_waiting() {
+        let d = dict(&[("A", "a"), ("A/B", "ab"), ("A/B/C", "abc"), ("D", "d")]);
+        let mut tr = Translator::new();
+        tr.push(&d, "A".into());
+        tr.push(&d, "B".into());
+        assert!(tr.take_back());
+        assert_eq!(tr.push(&d, "B".into()), vec![], "A is still there to join");
+        assert_eq!(tr.push(&d, "C".into()), vec![text(&["A", "B", "C"], "abc")]);
+        assert!(!tr.take_back(), "what is resolved is not the translator's to undo");
     }
 
     #[test]
