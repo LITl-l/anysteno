@@ -1,0 +1,4 @@
+# These are embedded in the binary and compared with the copies on users'
+# disks, so they must be the same bytes whatever system checks them out.
+/crates/steno-core/packs/** text eol=lf
+/crates/steno-core/superseded/** text eol=lf

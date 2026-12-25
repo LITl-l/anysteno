@@ -1,6 +1,8 @@
 //! anysteno — cross-platform stenography for any keyboard, any language.
 
 mod app;
+#[cfg(test)]
+mod disk_tests;
 mod fonts;
 mod platform;
 mod state;

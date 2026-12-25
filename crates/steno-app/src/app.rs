@@ -20,7 +20,7 @@ use steno_core::{
 use crate::platform::capture;
 use crate::platform::inject::Injector;
 use crate::platform::keymap::{is_space, nsh_key_name};
-use crate::state::{load_packs, Mode, Paths, Screen, Settings};
+use crate::state::{load_packs, LoadedPacks, LoadedSettings, Mode, Paths, Screen, Settings};
 use crate::ui::learn::LearnState;
 use crate::ui::lookup::LookupState;
 use crate::ui::practice::PracticeState;
@@ -58,21 +58,20 @@ pub fn shown(translation: &str) -> String {
 /// can be applied to the window rather than resizing visibly after it shows.
 pub struct Boot {
     pub paths: Paths,
-    pub settings: Settings,
-    pub packs: Vec<Pack>,
-    pub warnings: Vec<String>,
+    pub settings: LoadedSettings,
+    pub packs: LoadedPacks,
 }
 
 /// Load config and packs.
 pub fn boot(paths: Paths) -> Boot {
-    paths.seed_default_packs();
+    let unwritten = paths.seed_default_packs();
     let settings = paths.load_settings();
-    let (packs, warnings) = load_packs(&paths.packs_dir);
+    let mut packs = load_packs(&paths.packs_dir);
+    packs.warnings.extend(unwritten);
     Boot {
         paths,
         settings,
         packs,
-        warnings,
     }
 }
 
@@ -83,6 +82,15 @@ pub struct Model {
     pub packs: Vec<Pack>,
     /// Pack-loading problems, surfaced in Settings rather than discarded.
     pub warnings: Vec<String>,
+    /// Codes in `packs` that are the embedded copy because the one on disk
+    /// did not load.
+    stand_ins: Vec<String>,
+    /// What was wrong with `settings.json` at the start of this session.
+    settings_problem: Option<String>,
+    /// Why the latest save failed; `None` once one works again.
+    save_problem: Option<String>,
+    /// See [`LoadedSettings::can_save`].
+    can_save: bool,
 
     /// Derived from the active pack; rebuilt when the pack changes.
     pub curriculum: Curriculum,
@@ -115,9 +123,18 @@ impl Model {
     pub fn new(boot: Boot) -> Self {
         let Boot {
             paths,
-            settings,
-            packs,
-            warnings,
+            settings:
+                LoadedSettings {
+                    settings,
+                    problem: settings_problem,
+                    can_save,
+                },
+            packs:
+                LoadedPacks {
+                    packs,
+                    mut warnings,
+                    stand_ins,
+                },
         } = boot;
 
         let active = packs
@@ -126,6 +143,11 @@ impl Model {
             .or_else(|| packs.first())
             .cloned()
             .expect("at least one pack is always present");
+        // The saved choice stays as it is: the pack may only need a repair.
+        let fallback = (active.code != settings.pack_code)
+            .then(|| fallback_note(&settings.pack_code, &active.name));
+        warnings.splice(0..0, fallback.clone());
+        let status = settings_problem.clone().or(fallback).unwrap_or_default();
         let curriculum = Curriculum::derive(&active);
         let index = ReverseIndex::build(&active.dict);
         let formatter = new_formatter(&active, settings.mode);
@@ -139,6 +161,10 @@ impl Model {
             engine,
             packs,
             warnings,
+            stand_ins,
+            settings_problem,
+            save_problem: None,
+            can_save,
             curriculum,
             index,
             capture: None,
@@ -148,7 +174,7 @@ impl Model {
             practice: PracticeState::default(),
             lookup: LookupState::default(),
             font_status: crate::fonts::status(),
-            status: String::new(),
+            status,
             typing: false,
             window_size: None,
             saved_window,
@@ -213,6 +239,16 @@ impl Model {
         }
     }
 
+    /// Everything wrong with the files on disk, for Settings to list.
+    pub fn problems(&self) -> Vec<String> {
+        self.settings_problem
+            .iter()
+            .chain(&self.save_problem)
+            .chain(&self.warnings)
+            .cloned()
+            .collect()
+    }
+
     // --- persistence ----------------------------------------------------
 
     /// Write settings if anything asked for it. Called after every change.
@@ -222,13 +258,37 @@ impl Model {
         }
     }
 
-    fn persist(&mut self) {
-        if let Some(size) = self.window_size {
-            self.settings.window = Some(size);
-            self.saved_window = Some(size);
-        }
-        self.paths.save_settings(&self.settings);
+    /// Save, and return whether the user has something new to read about it:
+    /// the first of several failures in a row, or the end of them.
+    fn persist(&mut self) -> bool {
+        // Also after a failure: the timer retries, while `persist_if_dirty`
+        // would do so on every capture poll.
         self.dirty = false;
+        if !self.can_save {
+            return false;
+        }
+        if self.window_size.is_some() {
+            self.settings.window = self.window_size;
+        }
+        let problem = match self.paths.save_settings(&self.settings) {
+            Ok(()) => {
+                self.saved_window = self.settings.window;
+                None
+            }
+            Err(e) => Some(format!(
+                "Settings and lesson progress cannot be saved to {}: {e}. anysteno keeps trying; \
+                 what is not saved is lost when you close it.",
+                self.paths.settings_file.display()
+            )),
+        };
+        if problem == self.save_problem {
+            return false;
+        }
+        self.status = problem
+            .clone()
+            .unwrap_or_else(|| "saving works again".to_string());
+        self.save_problem = problem;
+        true
     }
 
     /// Record the window's size; it reaches disk with the next save rather
@@ -239,20 +299,27 @@ impl Model {
 
     /// Periodic save of the window size, run on a timer because the size is
     /// saved every few seconds rather than on exit: only writes when the size
-    /// actually moved.
-    pub fn save_window_if_changed(&mut self) {
-        if self.window_size.is_some() && self.window_size != self.saved_window {
-            self.persist();
-        }
+    /// actually moved, or to retry a save that failed. Returns whether anything
+    /// changed that the screen shows.
+    pub fn save_window_if_changed(&mut self) -> bool {
+        let moved = self.window_size.is_some() && self.window_size != self.saved_window;
+        (moved || self.save_problem.is_some()) && self.persist()
     }
 
     // --- packs ----------------------------------------------------------
 
+    /// Switch to a pack because the user chose it.
     pub fn set_pack(&mut self, index: usize) {
         let Some(pack) = self.packs.get(index).cloned() else {
             return;
         };
         self.settings.pack_code = pack.code.clone();
+        self.dirty = true;
+        self.open_pack(pack);
+    }
+
+    /// Switch to a pack without touching the saved choice.
+    fn open_pack(&mut self, pack: Pack) {
         self.curriculum = Curriculum::derive(&pack);
         self.index = ReverseIndex::build(&pack.dict);
         self.engine.set_pack(pack);
@@ -260,20 +327,50 @@ impl Model {
         self.learn = LearnState::default();
         self.practice.clear();
         self.formatter = new_formatter(self.engine.pack(), self.settings.mode);
-        self.dirty = true;
     }
 
     pub fn reload_packs(&mut self) {
-        let (packs, warnings) = load_packs(&self.paths.packs_dir);
-        self.packs = packs;
-        self.warnings = warnings;
-        let index = self
-            .packs
-            .iter()
-            .position(|p| p.code == self.settings.pack_code)
-            .unwrap_or(0);
-        self.set_pack(index);
+        let loaded = load_packs(&self.paths.packs_dir);
+        let was_stand_in = self.stand_ins.contains(&self.pack().code);
+        self.packs = loaded.packs;
+        self.warnings = loaded.warnings;
+        self.stand_ins = loaded.stand_ins;
         self.status = format!("reloaded {} pack(s)", self.packs.len());
+
+        let find = |code: &str| self.packs.iter().position(|p| p.code == code);
+        let open = self.pack().clone();
+        let chosen = &self.settings.pack_code;
+        // The embedded copy is no replacement for a pack that did load before:
+        // it lacks whatever the user changed.
+        let broke = |code: &str| {
+            code == open.code
+                && !was_stand_in
+                && self.stand_ins.iter().any(|stand_in| stand_in == code)
+        };
+        let note = match find(chosen).or_else(|| find(&open.code)) {
+            Some(i) if !broke(&self.packs[i].code) => {
+                let pack = self.packs[i].clone();
+                let note = (pack.code != *chosen).then(|| fallback_note(chosen, &pack.name));
+                self.open_pack(pack);
+                note
+            }
+            _ => {
+                let note = format!(
+                    "“{}” could not be loaded again, so the version from before stays open. Fix \
+                     the problem listed in Settings, then press Reload packs.",
+                    open.name
+                );
+                self.stand_ins.retain(|code| *code != open.code);
+                self.packs.retain(|p| p.code != open.code);
+                self.packs.push(open);
+                self.packs.sort_by(|a, b| a.code.cmp(&b.code));
+                Some(note)
+            }
+        };
+        if let Some(note) = note {
+            self.status = note.clone();
+            self.warnings.insert(0, note);
+        }
     }
 
     // --- screen and settings actions -------------------------------------
@@ -561,6 +658,15 @@ impl Model {
             Screen::Dictionary | Screen::Settings => {}
         }
     }
+}
+
+/// What to say while another pack stands in for the chosen one.
+fn fallback_note(chosen: &str, open: &str) -> String {
+    format!(
+        "The language you chose, “{chosen}”, could not be loaded, so “{open}” is open instead. \
+         Your choice is kept: repair the pack and press Reload packs in Settings, or choose \
+         another language there."
+    )
 }
 
 /// Turn one engine output into events.

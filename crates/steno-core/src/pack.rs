@@ -16,6 +16,7 @@
 //! and show the reason.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -50,12 +51,18 @@ pub enum PackError {
         #[source]
         source: std::io::Error,
     },
+    /// Editors that save as "Unicode" (UTF-16) or an old code page cause this;
+    /// the system's own message would not tell the user what to change.
+    #[error("{file} is not UTF-8 text; save it again with the encoding set to UTF-8")]
+    Encoding { file: String },
     #[error("invalid pack.toml: {0}")]
     Meta(String),
     #[error("invalid layout.toml: {0}")]
     Layout(String),
     #[error("invalid dict.json: {0}")]
     Dict(String),
+    #[error("invalid user.json: {0}")]
+    User(String),
 }
 
 #[derive(Deserialize)]
@@ -100,19 +107,9 @@ impl Pack {
         let layout_file: LayoutFile =
             toml::from_str(layout_toml).map_err(|e| PackError::Layout(e.to_string()))?;
 
-        let base: HashMap<String, String> =
-            serde_json::from_str(dict_json).map_err(|e| PackError::Dict(e.to_string()))?;
-        let dict = Dictionary::from_map(join_old_characters(base, meta.spaces));
-        let dict = match user_json {
-            Some(u) if !u.trim().is_empty() => {
-                let overlay: HashMap<String, String> =
-                    serde_json::from_str(u).map_err(|e| PackError::Dict(e.to_string()))?;
-                dict.overlaid_with(&join_old_characters(overlay, meta.spaces))
-            }
-            _ => dict,
-        };
+        let base = parse_words(dict_json).map_err(PackError::Dict)?;
 
-        Ok(Pack {
+        let mut pack = Pack {
             code: meta.code,
             name: meta.name,
             lang: meta.lang,
@@ -120,25 +117,65 @@ impl Pack {
             undo_stroke: meta.undo_stroke,
             spaces: meta.spaces,
             layout: Layout::new(layout_file.key, layout_file.map),
-            dict,
-        })
+            dict: Dictionary::from_map(join_old_characters(base, meta.spaces)),
+        };
+        if let Some(user_json) = user_json {
+            pack.overlay(user_json)?;
+        }
+        Ok(pack)
     }
 
-    /// Load a pack from a directory on disk. Reads `pack.toml`, `layout.toml`,
-    /// `dict.json`, and an optional `user.json`.
+    /// Load a pack's own files (`pack.toml`, `layout.toml`, `dict.json`) from a
+    /// directory on disk. Follow with [`Pack::add_user_words`]; the two are
+    /// separate so that a mistake in `user.json` cannot cost the whole pack.
     pub fn load_dir(dir: &Path) -> Result<Pack, PackError> {
-        let read = |name: &str| -> Result<String, PackError> {
-            std::fs::read_to_string(dir.join(name)).map_err(|e| PackError::Io {
-                file: name.to_string(),
-                source: e,
-            })
-        };
-        let pack_toml = read("pack.toml")?;
-        let layout_toml = read("layout.toml")?;
-        let dict_json = read("dict.json")?;
-        let user_json = std::fs::read_to_string(dir.join("user.json")).ok();
-        Pack::from_strs(&pack_toml, &layout_toml, &dict_json, user_json.as_deref())
+        Pack::from_strs(
+            &read(dir, "pack.toml")?,
+            &read(dir, "layout.toml")?,
+            &read(dir, "dict.json")?,
+            None,
+        )
     }
+
+    /// Merge the optional `user.json` in `dir` over the pack's dictionary. On
+    /// an error the pack is unchanged and still usable.
+    pub fn add_user_words(&mut self, dir: &Path) -> Result<(), PackError> {
+        // A link to nowhere is also "not found", but someone put it there.
+        let missing = |e: std::io::Error| e.kind() == ErrorKind::NotFound;
+        if std::fs::symlink_metadata(dir.join("user.json")).is_err_and(missing) {
+            return Ok(());
+        }
+        self.overlay(&read(dir, "user.json")?)
+    }
+
+    fn overlay(&mut self, user_json: &str) -> Result<(), PackError> {
+        if !user_json.trim().is_empty() {
+            let words = parse_words(user_json).map_err(PackError::User)?;
+            self.dict = self
+                .dict
+                .overlaid_with(&join_old_characters(words, self.spaces));
+        }
+        Ok(())
+    }
+}
+
+fn read(dir: &Path, name: &str) -> Result<String, PackError> {
+    std::fs::read_to_string(dir.join(name)).map_err(|e| match e.kind() {
+        ErrorKind::InvalidData => PackError::Encoding {
+            file: name.to_string(),
+        },
+        _ => PackError::Io {
+            file: name.to_string(),
+            source: e,
+        },
+    })
+}
+
+fn parse_words(json: &str) -> Result<HashMap<String, String>, String> {
+    // Windows editors put a byte order mark in front, which serde_json refuses
+    // with a message that points at nothing visible. The toml crate skips it.
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+    serde_json::from_str(json).map_err(|e| e.to_string())
 }
 
 /// Keep a bare single character (`c`, `.`, `か`) joined to the text before it
@@ -228,6 +265,20 @@ mod tests {
     fn bad_json_is_reported_not_panicked() {
         let err = Pack::from_strs(PACK, LAYOUT, "{ not json", None).unwrap_err();
         assert!(matches!(err, PackError::Dict(_)));
+    }
+
+    #[test]
+    fn a_mistake_in_user_json_is_not_blamed_on_dict_json() {
+        let err = Pack::from_strs(PACK, LAYOUT, "{}", Some(r#"{"SAT": "sat",}"#)).unwrap_err();
+        assert!(err.to_string().contains("user.json"), "{err}");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_accepted() {
+        let [pack, layout, dict, user] = [PACK, LAYOUT, r#"{"SAT":"sat"}"#, r#"{"TA":"ta"}"#]
+            .map(|text| format!("\u{feff}{text}"));
+        let p = Pack::from_strs(&pack, &layout, &dict, Some(&user)).unwrap();
+        assert_eq!(p.dict.len(), 2);
     }
 
     #[test]

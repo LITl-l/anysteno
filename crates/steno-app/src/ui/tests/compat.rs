@@ -118,6 +118,27 @@ fn one_character_entries_in_user_json_join() {
 }
 
 #[test]
+fn one_character_entries_in_user_json_join_the_built_in_copy_too() {
+    let en = embedded("en-beginner").unwrap();
+    let (dir, _) = with_pack(
+        "compat-stand-in",
+        "en-beginner",
+        &[
+            ("pack.toml", en.pack_toml),
+            ("layout.toml", en.layout_toml),
+            ("dict.json", "{ my edit"),
+            ("user.json", &format!("{{{CHARACTERS}}}")),
+        ],
+    );
+    let mut m = practice(&dir, "en-beginner");
+    assert!(m.problems()[0].contains("dict.json"), "{:?}", m.problems());
+    for (strokes, expected) in WRITTEN {
+        writes(&mut m, strokes, expected);
+    }
+    writes(&mut m, &["KR", "A", "T"], "cat");
+}
+
+#[test]
 fn one_character_entries_in_a_third_party_pack_join() {
     let en = embedded("en-beginner").unwrap();
     let (dir, _) = with_pack(

@@ -8,11 +8,14 @@
 //! user can read and customise them; user edits are then loaded from disk.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use steno_core::defaults::{is_superseded, EmbeddedPack, EMBEDDED};
 use steno_core::pack::Pack;
 
 use crate::ui::theme::ThemeMode;
@@ -71,34 +74,26 @@ impl Screen {
 
 /// User-persisted settings.
 ///
-/// Every field added after the first release carries `#[serde(default)]`: an
-/// older `settings.json` is missing them, and without the default the whole
-/// file would fail to parse and silently reset the user's pack choice.
+/// A missing field takes its default, because an older `settings.json` lacks the
+/// newer ones. An unknown one is refused, so that [`Paths::load_settings`] backs
+/// the file up: a save would drop the field, and it may be a misspelt
+/// `progress`. A field removed from here must therefore still be accepted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub pack_code: String,
     pub mode: Mode,
     pub enabled: bool,
-    #[serde(default)]
     pub theme: ThemeMode,
-    #[serde(default)]
     pub screen: Screen,
     /// Whether the first-run walkthrough has been dismissed.
-    #[serde(default)]
     pub onboarded: bool,
     /// Show the stroke hint before the first mistake, not just after one.
-    #[serde(default = "yes")]
     pub show_hints: bool,
     /// Pack code → number of lessons finished.
-    #[serde(default)]
     pub progress: BTreeMap<String, usize>,
     /// Last window size, so the app reopens the size the user left it.
-    #[serde(default)]
     pub window: Option<[f32; 2]>,
-}
-
-fn yes() -> bool {
-    true
 }
 
 impl Default for Settings {
@@ -155,89 +150,393 @@ impl Paths {
         }
     }
 
-    pub fn load_settings(&self) -> Settings {
-        fs::read_to_string(&self.settings_file)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
+    pub fn load_settings(&self) -> LoadedSettings {
+        let file = self.settings_file.display();
+        let loaded = |problem, can_save| LoadedSettings {
+            settings: Settings::default(),
+            problem,
+            can_save,
+        };
+        let bytes = match fs::read(&self.settings_file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let dangling = fs::symlink_metadata(&self.settings_file).is_ok();
+                let problem = dangling.then(|| {
+                    format!(
+                        "{file} is a link to a file that does not exist, so settings and lesson \
+                         progress start from scratch."
+                    )
+                });
+                return loaded(problem, true);
+            }
+            Err(e) => {
+                let problem = format!(
+                    "{file} cannot be read ({e}). It was left as it is, and nothing you do now \
+                     is saved. Make it readable, or move it away to start from scratch, then \
+                     restart anysteno."
+                );
+                return loaded(Some(problem), false);
+            }
+        };
+        if bytes.is_empty() {
+            let problem =
+                "settings.json was empty, so settings and lesson progress start from scratch.";
+            return loaded(Some(problem.to_string()), true);
+        }
 
-    pub fn save_settings(&self, settings: &Settings) {
-        let _ = fs::create_dir_all(&self.root);
-        if let Ok(json) = serde_json::to_string_pretty(settings) {
-            let _ = fs::write(&self.settings_file, json);
+        let (settings, damage) = parse_settings(&bytes);
+        let Some(damage) = damage else {
+            return LoadedSettings {
+                settings,
+                problem: None,
+                can_save: true,
+            };
+        };
+        let (outcome, can_save) = match self.back_up_settings(&bytes) {
+            Ok(backup) => (
+                format!(
+                    "The damaged file is kept as {}. If you can repair it, close anysteno and \
+                     put it back.",
+                    backup.display()
+                ),
+                true,
+            ),
+            Err(e) => (
+                format!(
+                    "The damaged file could not be copied to a backup ({e}), so it was left as \
+                     it is and nothing you do now is saved. Make {} writable, then restart \
+                     anysteno.",
+                    self.root.display()
+                ),
+                false,
+            ),
+        };
+        LoadedSettings {
+            settings,
+            problem: Some(format!("settings.json is damaged: {damage} {outcome}")),
+            can_save,
         }
     }
 
-    /// Write the embedded official packs to disk on first run (never clobbering
-    /// existing user edits).
-    pub fn seed_default_packs(&self) {
-        for embedded in steno_core::defaults::EMBEDDED {
+    /// Keep a copy of a damaged settings file, beside any earlier ones. The
+    /// same damage seen again (nothing was saved in between) is one copy.
+    fn back_up_settings(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let mut n = 1;
+        loop {
+            let path = self.root.join(match n {
+                1 => "settings.damaged.json".to_string(),
+                n => format!("settings.damaged-{n}.json"),
+            });
+            match File::options().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+                    if written.is_err() {
+                        let _ = fs::remove_file(&path);
+                    }
+                    return written.map(|()| path);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if fs::read(&path).is_ok_and(|kept| kept == bytes) {
+                        return Ok(path);
+                    }
+                    n += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
+        fs::create_dir_all(&self.root)?;
+        let json = serde_json::to_string_pretty(settings)?;
+        write_atomic(&self.settings_file, json.as_bytes())
+    }
+
+    /// Write the embedded official packs to disk on first run, and later bring
+    /// their files up to date, never touching one the user may have edited.
+    /// Returns what could not be written.
+    pub fn seed_default_packs(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        let _ = fs::create_dir_all(&self.packs_dir);
+        if fs::read_dir(&self.packs_dir).is_err() {
+            // `load_packs` reports this once, rather than here once per pack.
+            return problems;
+        }
+        for embedded in EMBEDDED {
             let dir = self.packs_dir.join(embedded.code);
-            if dir.exists() {
-                refresh_superseded(&dir, embedded);
+            if let Err(e) = fs::create_dir_all(&dir) {
+                problems.push(format!("{}: could not be created: {e}", dir.display()));
                 continue;
             }
-            if fs::create_dir_all(&dir).is_err() {
-                continue;
+            for (name, current) in embedded.files() {
+                let path = dir.join(name);
+                if !is_ours_to_write(&path, embedded, name) {
+                    continue;
+                }
+                if let Err(e) = write_atomic(&path, current.as_bytes()) {
+                    problems.push(format!("{}: could not be written: {e}", path.display()));
+                }
             }
-            let _ = fs::write(dir.join("pack.toml"), embedded.pack_toml);
-            let _ = fs::write(dir.join("layout.toml"), embedded.layout_toml);
-            let _ = fs::write(dir.join("dict.json"), embedded.dict_json);
+        }
+        problems
+    }
+}
+
+/// What start-up made of `settings.json`.
+pub struct LoadedSettings {
+    pub settings: Settings,
+    /// What was wrong with the file and what became of it, for the user.
+    pub problem: Option<String>,
+    /// False while the file on disk holds something kept nowhere else, which
+    /// a save would destroy.
+    pub can_save: bool,
+}
+
+/// Read as much of a settings file as possible, and describe what is wrong
+/// with it, if anything.
+fn parse_settings(bytes: &[u8]) -> (Settings, Option<String>) {
+    let text = match bytes {
+        // What PowerShell's `>` writes, and Notepad as "Unicode".
+        [0xFF, 0xFE, rest @ ..] => {
+            let units = rest.as_chunks().0.iter().map(|u| u16::from_le_bytes(*u));
+            String::from_utf16_lossy(&units.collect::<Vec<_>>())
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    // Windows editors add a byte order mark, which serde_json refuses.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let reason = match serde_json::from_str(text) {
+        Ok(settings) if std::str::from_utf8(bytes).is_ok() => return (settings, None),
+        Ok(_) => "it is not UTF-8 text".to_string(),
+        Err(e) => e.to_string(),
+    };
+    let Ok(Value::Object(mut fields)) = serde_json::from_str(text) else {
+        let damage =
+            format!("{reason}. Settings and lesson progress therefore start from scratch.");
+        return (Settings::default(), Some(damage));
+    };
+
+    // Take over one field at a time, so that a bad one costs only itself.
+    let mut lost = Vec::new();
+    if let Some(Value::Object(progress)) = fields.get_mut("progress") {
+        progress.retain(|code, done| {
+            let good = done.is_u64();
+            if !good {
+                lost.push(format!("progress in {code}"));
+            }
+            good
+        });
+    }
+    let mut settings = Settings::default();
+    let mut good = serde_json::Map::new();
+    for (name, value) in fields {
+        let mut with_field = good.clone();
+        with_field.insert(name.clone(), value);
+        match serde_json::from_value(Value::Object(with_field.clone())) {
+            Ok(parsed) => (settings, good) = (parsed, with_field),
+            Err(_) => lost.push(name),
+        }
+    }
+    let damage = if lost.is_empty() {
+        format!("{reason}. Its settings and lesson progress could still be read.")
+    } else {
+        format!(
+            "{reason}. Not usable: {}. Everything else was kept.",
+            lost.join(", ")
+        )
+    };
+    (settings, Some(damage))
+}
+
+/// Replace `path` in one step, so that a crash or a full disk leaves either
+/// the old contents or the new, never a part.
+fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let path = follow_links(path)?;
+    let old = fs::metadata(&path).ok().map(|m| m.permissions());
+    // Renaming over a read-only file works on Unix, but it is not ours to undo.
+    if old.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "the file is read-only",
+        ));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let prefix = format!(".{name}.");
+    remove_leftovers(&path, &prefix);
+
+    let temporary = path.with_file_name(format!("{prefix}{}.tmp", std::process::id()));
+    let written = (|| {
+        let mut file = File::create(&temporary)?;
+        file.write_all(contents)?;
+        if let Some(old) = old {
+            file.set_permissions(old)?;
+        }
+        // Without this a power cut can keep the rename and lose the contents.
+        file.sync_all()?;
+        fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// The file `path` stands for. Renaming onto a link would replace the link
+/// itself; `fs::canonicalize` would refuse one whose target does not exist yet.
+fn follow_links(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(target) = fs::read_link(&path) else {
+            return Ok(path);
+        };
+        path = path.with_file_name("").join(target);
+    }
+    Err(io::Error::new(
+        ErrorKind::InvalidInput,
+        "too many links lead to one another",
+    ))
+}
+
+/// Remove the temporary files of processes that were killed while saving
+/// `path`.
+fn remove_leftovers(path: &Path, prefix: &str) {
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let Ok(entries) = fs::read_dir(folder.unwrap_or(Path::new("."))) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(prefix)?.strip_suffix(".tmp"));
+        if pid.is_some_and(|pid| pid.parse::<u32>().is_ok()) {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-/// Bring an official pack written by an earlier release up to date, file by
-/// file, but only where the file on disk is exactly what that release shipped.
-/// A file the user edited is never touched.
-fn refresh_superseded(dir: &Path, embedded: &steno_core::defaults::EmbeddedPack) {
-    for (name, current) in embedded.files() {
-        let path = dir.join(name);
-        let Ok(on_disk) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if steno_core::defaults::is_superseded(embedded.code, name, &on_disk) {
-            let _ = fs::write(&path, current);
+/// Whether an official pack's file may be written: it is missing, exactly what
+/// an earlier release shipped, or what an interrupted write left. Anything else
+/// may be the user's work.
+fn is_ours_to_write(path: &Path, embedded: &EmbeddedPack, name: &str) -> bool {
+    match fs::read(path) {
+        Ok(on_disk) => {
+            embedded.is_cut_short(name, &on_disk)
+                || std::str::from_utf8(&on_disk)
+                    .is_ok_and(|text| is_superseded(embedded.code, name, text))
         }
+        // A link to nowhere is "not found" too, but someone put it there.
+        Err(e) => e.kind() == ErrorKind::NotFound && fs::symlink_metadata(path).is_err(),
     }
+}
+
+/// What [`load_packs`] found.
+pub struct LoadedPacks {
+    /// Sorted by code, each code once.
+    pub packs: Vec<Pack>,
+    /// Everything that went wrong, for the user.
+    pub warnings: Vec<String>,
+    /// Codes of the packs that are the embedded copy because none on disk
+    /// loaded.
+    pub stand_ins: Vec<String>,
 }
 
 /// Load every available pack: those on disk (user-editable), falling back to the
-/// embedded copies for any that fail to load. Returns packs plus any warnings.
-pub fn load_packs(packs_dir: &Path) -> (Vec<Pack>, Vec<String>) {
-    let mut packs = Vec::new();
+/// embedded copies for official ones that fail to load.
+pub fn load_packs(packs_dir: &Path) -> LoadedPacks {
     let mut warnings = Vec::new();
-    let mut loaded_codes = Vec::new();
+    let mut paths = Vec::new();
+    let listing = fs::read_dir(packs_dir);
+    let listed = listing.is_ok();
+    match listing {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(e) => warnings.push(format!("{}: {e}", packs_dir.display())),
+                }
+            }
+        }
+        Err(e) => warnings.push(format!(
+            "{}: the packs folder cannot be read, so only the built-in packs are available: {e}",
+            packs_dir.display()
+        )),
+    }
 
-    if let Ok(entries) = fs::read_dir(packs_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
+    let mut found = Vec::new();
+    for path in paths {
+        match fs::metadata(&path) {
+            Ok(meta) if !meta.is_dir() => continue,
+            Ok(_) => {}
+            Err(e) => {
+                warnings.push(format!("{}: {e}", path.display()));
                 continue;
             }
-            match Pack::load_dir(&path) {
-                Ok(pack) => {
-                    loaded_codes.push(pack.code.clone());
-                    packs.push(pack);
-                }
-                Err(e) => warnings.push(format!("{}: {e}", path.display())),
+        }
+        match Pack::load_dir(&path) {
+            Ok(mut pack) => {
+                add_user_words(&mut pack, &path, &mut warnings);
+                found.push((path, pack));
             }
+            Err(e) => warnings.push(format!("{}: {e}", path.display())),
+        }
+    }
+
+    // Everything from the saved choice to lesson progress goes by code, so only
+    // one pack per code can be used. Prefer the folder named like the code: the
+    // other is most likely a copy of it.
+    found
+        .sort_by_key(|(path, pack)| (pack.code.clone(), !path.ends_with(&pack.code), path.clone()));
+    let mut packs: Vec<Pack> = Vec::new();
+    let mut used = PathBuf::new();
+    for (path, pack) in found {
+        if packs.last().is_some_and(|last| last.code == pack.code) {
+            warnings.push(format!(
+                "{} has the same code, “{}”, as {} and is not used. Change `code` in its \
+                 pack.toml, then press Reload packs.",
+                path.display(),
+                pack.code,
+                used.display()
+            ));
+        } else {
+            packs.push(pack);
+            used = path;
         }
     }
 
     // Ensure the official packs are always present even if disk load failed.
-    for embedded in steno_core::defaults::EMBEDDED {
-        if !loaded_codes.iter().any(|c| c == embedded.code) {
+    let mut stand_ins = Vec::new();
+    for embedded in EMBEDDED {
+        if !packs.iter().any(|p| p.code == embedded.code) {
             match embedded.load() {
-                Ok(pack) => packs.push(pack),
+                Ok(mut pack) => {
+                    if listed {
+                        let dir = packs_dir.join(embedded.code);
+                        add_user_words(&mut pack, &dir, &mut warnings);
+                    }
+                    stand_ins.push(pack.code.clone());
+                    packs.push(pack);
+                }
                 Err(e) => warnings.push(format!("embedded {}: {e}", embedded.code)),
             }
         }
     }
 
     packs.sort_by(|a, b| a.code.cmp(&b.code));
-    (packs, warnings)
+    LoadedPacks {
+        packs,
+        warnings,
+        stand_ins,
+    }
+}
+
+fn add_user_words(pack: &mut Pack, dir: &Path, warnings: &mut Vec<String>) {
+    if let Err(e) = pack.add_user_words(dir) {
+        warnings.push(format!(
+            "{}: {e}. The pack works without the words in it; fix it, then press Reload packs.",
+            dir.display()
+        ));
+    }
 }
 
 #[cfg(test)]
