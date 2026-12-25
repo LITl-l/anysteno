@@ -102,10 +102,11 @@ spaces, so `KA`, `TPHA` writes かな.
 ## Install & run
 
 anysteno builds with a standard Rust toolchain. On NixOS the provided shell
-supplies the toolchain and the needed system libraries:
+supplies the toolchain and the needed system libraries, at the versions pinned
+in `flake.lock`:
 
 ```sh
-nix-shell            # or: nix develop   (flake)
+nix develop          # or, without flakes: nix-shell
 cargo run -p steno-app --release
 ```
 
@@ -238,6 +239,10 @@ decided without a screen and covered by unit tests. See [`DESIGN.md`](DESIGN.md)
 for the full design.
 
 ## Development
+
+[`just`](https://just.systems) names the everyday commands: `just` lists them, and
+`just check` is the one to run before pushing. The Nix shell includes it. With
+your own Rust toolchain, install `just` yourself; the recipes are the same.
 
 ```sh
 nix-shell --run 'cargo test'      # 262 tests: 161 in steno-core, 101 in steno-app
