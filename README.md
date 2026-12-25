@@ -57,6 +57,8 @@ Four screens, in the sidebar:
 The drill is deliberately forgiving: a wrong answer never advances and never
 ends the run, it just reveals the chord on the keyboard. Recalling a chord is
 the hard part of steno, and hiding the answer after a miss only stalls you.
+Words can be skipped too, but a lesson only counts as finished once you have
+answered at least one of its words correctly.
 
 ## How steno works here
 
@@ -255,7 +257,7 @@ for the full design.
 your own Rust toolchain, install `just` yourself; the recipes are the same.
 
 ```sh
-nix-shell --run 'cargo test'      # 320 tests: 165 in steno-core, 155 in steno-app
+nix-shell --run 'cargo test'      # 322 tests: 165 in steno-core, 157 in steno-app
 nix-shell --run 'cargo clippy --all-targets'
 
 # The build without the key-suppressing backend is supported too, so it is

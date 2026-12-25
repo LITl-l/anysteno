@@ -449,11 +449,71 @@ fn the_lesson_summary_counts_the_pack_in_use() {
     let settings = returning("Learn").replace("en-beginner", "gone");
     let mut app = start(&profile("learn-pack-gone", Some(&settings)));
     app.press("id:start-lesson-0").unwrap();
-    while app.shows("Skip word") {
-        app.press("Skip word").unwrap();
-    }
+    answer_the_first_word(&mut app);
+    skip_the_rest(&mut app);
     let total = Curriculum::derive(&english()).len();
     app.wait_for(&format!("1 of {total} lessons finished")).unwrap();
+}
+
+/// Answer word 1 of the first English lesson.
+fn answer_the_first_word(app: &mut Headless) {
+    let pack = english();
+    let curriculum = Curriculum::derive(&pack);
+    let items = &curriculum.get(0).expect("a first lesson").items;
+    let key = single_key(&pack, &items[0].strokes[0]).expect("the first word is one key");
+    app.wait_for(&format!("word 1 of {}", items.len())).unwrap();
+    app.press_key(&key).unwrap();
+    app.wait_for("Correct").unwrap();
+}
+
+fn skip_the_rest(app: &mut Headless) {
+    while count(app, "text:Skip word") > 0 {
+        app.press("Skip word").unwrap();
+    }
+}
+
+#[test]
+fn a_lesson_counts_from_the_first_right_answer() {
+    let dir = profile("learn-skipped", Some(&returning("Learn")));
+    let mut app = start(&dir);
+    let total = Curriculum::derive(&english()).len();
+    app.press("id:start-lesson-0").unwrap();
+    app.press_key("d").unwrap(); // R, not the first word
+    app.wait_for("1 try on this word").unwrap();
+    skip_the_rest(&mut app);
+
+    app.wait_for("No word answered correctly").unwrap();
+    assert!(app.shows("This lesson does not count as finished yet. One right answer is enough."));
+    assert!(app.shows(&format!("0 of {total} lessons finished")));
+    assert!(!app.shows("Lesson complete"));
+    // Finishing the next lesson would mark this one as finished too.
+    assert_eq!(count(&app, "text:Next lesson"), 0);
+    assert_eq!(saved(&dir).lessons_done("en-beginner"), 0);
+
+    app.press("Repeat").unwrap();
+    answer_the_first_word(&mut app);
+    skip_the_rest(&mut app);
+    app.wait_for("Lesson complete").unwrap();
+    assert!(app.shows(&format!("1 of {total} lessons finished")));
+    assert_eq!(count(&app, "text:Next lesson"), 1);
+    app.wait_until("progress saved", SETTLE, |_| saved(&dir).lessons_done("en-beginner") == 1)
+        .unwrap();
+}
+
+#[test]
+fn skipping_through_a_finished_lesson_takes_nothing_back() {
+    let settings = returning("Learn").replacen('{', r#"{"progress":{"en-beginner":2},"#, 1);
+    let dir = profile("learn-skipped-again", Some(&settings));
+    let mut app = start(&dir);
+    let total = Curriculum::derive(&english()).len();
+    app.press("id:start-lesson-0").unwrap();
+    skip_the_rest(&mut app);
+
+    app.wait_for("No word answered correctly").unwrap();
+    assert!(app.shows("This lesson still counts as finished from before."));
+    assert!(app.shows(&format!("2 of {total} lessons finished")));
+    assert_eq!(count(&app, "text:Next lesson"), 1);
+    assert_eq!(saved(&dir).lessons_done("en-beginner"), 2);
 }
 
 #[test]
@@ -1066,14 +1126,11 @@ fn chords_still_arrive_after_any_button() {
     app.press("Skip word").unwrap();
     judged(&mut app, "Skip word");
 
-    while count(&app, "text:Lesson complete") == 0 {
-        app.press("Skip word").unwrap();
-    }
+    skip_the_rest(&mut app);
     app.press("Repeat").unwrap();
     judged(&mut app, "Repeat");
-    while count(&app, "text:Lesson complete") == 0 {
-        app.press("Skip word").unwrap();
-    }
+    answer_the_first_word(&mut app);
+    skip_the_rest(&mut app);
     app.press("Next lesson").unwrap();
     judged(&mut app, "Next lesson");
     app.press("End lesson").unwrap();

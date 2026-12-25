@@ -128,6 +128,13 @@ Candidates are deduplicated by rendered output *text*, not by stroke.
 out, not which key produced it — offering both would set a target that cannot be
 marked wrong.
 
+A lesson counts as finished once one of its words was answered correctly. The
+bar is that low because skipping is a fair way through words one already knows;
+with no right answer at all, "finished" would say nothing. Progress is a count,
+so finishing a lesson finishes every one before it. The summary of a lesson that
+does not count therefore offers to repeat it but not to go on, which would bypass
+the rule; the lesson list still opens any lesson.
+
 ## Key decisions & trade-offs
 
 - **Chording, not sequential typing.** Required for "any keyboard" and real
@@ -263,11 +270,11 @@ recognising superseded shipped files, plus 44 integration tests: 36 for the
 formatter in `tests/format.rs`, including undo replayed over multi-byte text and
 unspaced languages, seven in `tests/bare_characters.rs` for dictionaries that
 spell with bare characters, and one in `tests/format_memory.rs` that counts
-allocations to keep undo history linear. The `steno-app` layer adds 155: one
+allocations to keep undo history linear. The `steno-app` layer adds 157: one
 headless test per screen and for the keyboard view, chords, formatted output in
 English and Japanese, text fields, file problems, drills and lookup in packs other
 than the shipped ones, the walkthrough, moving between screens, and what stays in
-the window (44, through `nsh_testing::Headless` and the model), packs that spell
+the window (46, through `nsh_testing::Headless` and the model), packs that spell
 with bare characters (6), damaged, missing and unwritable files (23), settings
 migration, progress tracking and refreshing shipped packs (5), the embedded
 font's coverage of the shipped packs (2), the keyboard drawing (2), theme colour
