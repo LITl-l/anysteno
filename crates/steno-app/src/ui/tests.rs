@@ -8,7 +8,7 @@
 //! highlighting are covered against the model below.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -54,11 +54,11 @@ fn returning(screen: &str) -> String {
     )
 }
 
-fn start(dir: &PathBuf) -> Headless {
+fn start(dir: &Path) -> Headless {
     start_at(dir, 980.0, 760.0)
 }
 
-fn start_at(dir: &PathBuf, width: f32, height: f32) -> Headless {
+fn start_at(dir: &Path, width: f32, height: f32) -> Headless {
     let root = super::root(dir.to_string_lossy().into_owned());
     start_root(root, width, height)
 }
@@ -73,8 +73,8 @@ fn start_root(root: Root, width: f32, height: f32) -> Headless {
     app
 }
 
-fn saved(dir: &PathBuf) -> Settings {
-    Paths::at(dir.clone()).load_settings().settings
+fn saved(dir: &Path) -> Settings {
+    Paths::at(dir.to_path_buf()).load_settings().settings
 }
 
 fn english() -> Pack {
@@ -449,11 +449,71 @@ fn the_lesson_summary_counts_the_pack_in_use() {
     let settings = returning("Learn").replace("en-beginner", "gone");
     let mut app = start(&profile("learn-pack-gone", Some(&settings)));
     app.press("id:start-lesson-0").unwrap();
-    while app.shows("Skip word") {
-        app.press("Skip word").unwrap();
-    }
+    answer_the_first_word(&mut app);
+    skip_the_rest(&mut app);
     let total = Curriculum::derive(&english()).len();
     app.wait_for(&format!("1 of {total} lessons finished")).unwrap();
+}
+
+/// Answer word 1 of the first English lesson.
+fn answer_the_first_word(app: &mut Headless) {
+    let pack = english();
+    let curriculum = Curriculum::derive(&pack);
+    let items = &curriculum.get(0).expect("a first lesson").items;
+    let key = single_key(&pack, &items[0].strokes[0]).expect("the first word is one key");
+    app.wait_for(&format!("word 1 of {}", items.len())).unwrap();
+    app.press_key(&key).unwrap();
+    app.wait_for("Correct").unwrap();
+}
+
+fn skip_the_rest(app: &mut Headless) {
+    while count(app, "text:Skip word") > 0 {
+        app.press("Skip word").unwrap();
+    }
+}
+
+#[test]
+fn a_lesson_counts_from_the_first_right_answer() {
+    let dir = profile("learn-skipped", Some(&returning("Learn")));
+    let mut app = start(&dir);
+    let total = Curriculum::derive(&english()).len();
+    app.press("id:start-lesson-0").unwrap();
+    app.press_key("d").unwrap(); // R, not the first word
+    app.wait_for("1 try on this word").unwrap();
+    skip_the_rest(&mut app);
+
+    app.wait_for("No word answered correctly").unwrap();
+    assert!(app.shows("This lesson does not count as finished yet. One right answer is enough."));
+    assert!(app.shows(&format!("0 of {total} lessons finished")));
+    assert!(!app.shows("Lesson complete"));
+    // Finishing the next lesson would mark this one as finished too.
+    assert_eq!(count(&app, "text:Next lesson"), 0);
+    assert_eq!(saved(&dir).lessons_done("en-beginner"), 0);
+
+    app.press("Repeat").unwrap();
+    answer_the_first_word(&mut app);
+    skip_the_rest(&mut app);
+    app.wait_for("Lesson complete").unwrap();
+    assert!(app.shows(&format!("1 of {total} lessons finished")));
+    assert_eq!(count(&app, "text:Next lesson"), 1);
+    app.wait_until("progress saved", SETTLE, |_| saved(&dir).lessons_done("en-beginner") == 1)
+        .unwrap();
+}
+
+#[test]
+fn skipping_through_a_finished_lesson_takes_nothing_back() {
+    let settings = returning("Learn").replacen('{', r#"{"progress":{"en-beginner":2},"#, 1);
+    let dir = profile("learn-skipped-again", Some(&settings));
+    let mut app = start(&dir);
+    let total = Curriculum::derive(&english()).len();
+    app.press("id:start-lesson-0").unwrap();
+    skip_the_rest(&mut app);
+
+    app.wait_for("No word answered correctly").unwrap();
+    assert!(app.shows("This lesson still counts as finished from before."));
+    assert!(app.shows(&format!("2 of {total} lessons finished")));
+    assert_eq!(count(&app, "text:Next lesson"), 1);
+    assert_eq!(saved(&dir).lessons_done("en-beginner"), 2);
 }
 
 #[test]
@@ -851,6 +911,64 @@ fn a_half_written_word_does_not_wait_while_its_lesson_is_left() {
     app.wait_for("Not quite — that gave “k”").unwrap();
 }
 
+/// Undo removes one stroke at a time while strokes wait, and only then the word
+/// before them. The button and the chord are the same thing.
+#[test]
+fn undo_takes_back_what_is_waiting_before_what_is_written() {
+    for by in ["the chord", "the button"] {
+        let undo = |m: &mut Model| match by {
+            "the chord" => chord(m, "*"),
+            _ => m.undo(),
+        };
+        let dir = profile("model-undo-waiting", Some(&returning("Practice")));
+        user_dictionary(&dir, r#"{"KAT/-S": "cats", "KAT/-S/-D": "catsed"}"#);
+        let mut m = Model::new(boot(Paths::at(dir)));
+        for stroke in ["HAT", "KAT", "-S"] {
+            chord(&mut m, stroke);
+        }
+        assert_eq!((m.output().as_str(), m.pending().len()), ("hat", 2));
+        undo(&mut m);
+        assert_eq!((m.output().as_str(), m.pending()), ("hat", vec!["KAT".into()]), "{by}");
+        undo(&mut m);
+        assert_eq!((m.output().as_str(), m.pending().len()), ("hat", 0), "{by}");
+        undo(&mut m);
+        assert_eq!(m.output(), "", "{by}: nothing waits, so the word goes");
+    }
+}
+
+#[test]
+fn undoing_a_waiting_stroke_takes_it_off_the_screen() {
+    let dict = r#"{"A": "a", "K": "k", "A/K": "joined"}"#;
+    let mut app = start(&own_pack("practice-undo-waiting", "Practice", dict, str::to_string));
+    app.press_key("s").unwrap(); // K
+    app.press_key("c").unwrap(); // A
+    app.wait_for("waiting on: A (press space to settle)").unwrap();
+    app.press("Undo").unwrap();
+    app.wait_until("nothing waits", SETTLE, |app| {
+        !app.shows("waiting on: A (press space to settle)")
+    })
+    .unwrap();
+    assert_eq!(count(&app, "id:output"), 1, "the word before stays");
+}
+
+#[test]
+fn undo_in_a_lesson_takes_back_one_stroke_of_a_half_written_word() {
+    let dict = r#"{"A": "a", "K": "k", "A/K/A": "joined"}"#;
+    let mut app = start(&own_pack("learn-undo", "Learn", dict, str::to_string));
+    app.press("id:start-lesson-0").unwrap();
+    for key in ["c", "s", "c", "s"] {
+        app.press_key(key).unwrap();
+    }
+    app.wait_for("A/K so far — the word takes another stroke").unwrap();
+    app.press_key("t").unwrap(); // the undo stroke
+    app.wait_for("A so far — the word takes another stroke").unwrap();
+    for key in ["s", "c"] {
+        app.press_key(key).unwrap();
+    }
+    app.wait_for("Lesson complete").unwrap();
+    assert!(app.shows("100%"), "undo is no answer");
+}
+
 #[test]
 fn changing_language_drops_the_chord_on_show() {
     let dir = profile("lookup-language", Some(&returning("Dictionary")));
@@ -1008,14 +1126,11 @@ fn chords_still_arrive_after_any_button() {
     app.press("Skip word").unwrap();
     judged(&mut app, "Skip word");
 
-    while count(&app, "text:Lesson complete") == 0 {
-        app.press("Skip word").unwrap();
-    }
+    skip_the_rest(&mut app);
     app.press("Repeat").unwrap();
     judged(&mut app, "Repeat");
-    while count(&app, "text:Lesson complete") == 0 {
-        app.press("Skip word").unwrap();
-    }
+    answer_the_first_word(&mut app);
+    skip_the_rest(&mut app);
     app.press("Next lesson").unwrap();
     judged(&mut app, "Next lesson");
     app.press("End lesson").unwrap();
@@ -1206,6 +1321,46 @@ fn undo_stops_at_anything_the_user_did_in_the_other_application() {
         desk.chord(&UNDO);
         assert_eq!(desk.document.text(), "my own document", "after {act:?}");
     }
+}
+
+/// A desk whose dictionary also has `KAT/-S`, so that KAT waits, with HAT
+/// typed and KAT waiting.
+fn desk_with_kat_waiting(name: &str) -> Desk {
+    let mut desk = Desk::new(name, "my own document", &system_wide());
+    user_dictionary(&desk.model.paths.root, r#"{"KAT/-S": "cats"}"#);
+    desk.model.reload_packs();
+    desk.model.tick();
+    desk.chord(&HAT);
+    desk.chord(&KAT);
+    assert_eq!(desk.document.text(), "my own document hat");
+    assert_eq!(desk.model.pending(), ["KAT"]);
+    desk
+}
+
+#[test]
+fn undoing_a_waiting_stroke_sends_no_key_to_the_other_application() {
+    let mut desk = desk_with_kat_waiting("desk-undo-waiting");
+    let before = desk.document.presses_left.get();
+    desk.chord(&UNDO);
+    assert_eq!(before - desk.document.presses_left.get(), 0, "key presses sent");
+    assert_eq!(desk.document.text(), "my own document hat");
+    assert!(desk.model.pending().is_empty());
+
+    desk.chord(&UNDO);
+    assert_eq!(before - desk.document.presses_left.get(), 4, "one backspace per character");
+    assert_eq!(desk.document.text(), "my own document");
+}
+
+#[test]
+fn a_stroke_that_waits_while_the_user_types_can_be_undone_but_nothing_before_it() {
+    let mut desk = desk_with_kat_waiting("desk-undo-waiting-return");
+    desk.play(&[('+', Key::Return), ('-', Key::Return)]);
+    assert_eq!(desk.model.pending(), ["KAT"], "no word is lost");
+    let before = desk.document.presses_left.get();
+    desk.chord(&UNDO);
+    assert!(desk.model.pending().is_empty());
+    desk.chord(&UNDO);
+    assert_eq!(before, desk.document.presses_left.get(), "no key press sent");
 }
 
 #[test]

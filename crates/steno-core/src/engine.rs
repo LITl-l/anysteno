@@ -30,6 +30,16 @@ impl KeyEvent {
     }
 }
 
+/// What an undo removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undo {
+    /// The last stroke that was waiting for a longer entry. The engine has
+    /// dropped it, and nothing was ever written for it.
+    Waiting,
+    /// The last thing written, which only the caller can take back.
+    Written,
+}
+
 /// What the engine produced from a single key event.
 #[derive(Debug, Clone, Default)]
 pub struct EngineOutput {
@@ -37,8 +47,8 @@ pub struct EngineOutput {
     pub stroke: Option<String>,
     /// Translations that became final (text, no-match).
     pub translations: Vec<Translation>,
-    /// `true` if the completed stroke was the pack's undo command.
-    pub undo: bool,
+    /// Set if the completed stroke was the pack's undo command.
+    pub undo: Option<Undo>,
 }
 
 impl EngineOutput {
@@ -123,18 +133,29 @@ impl Engine {
             return EngineOutput::empty();
         }
 
-        // The undo command bypasses the dictionary and flushes pending strokes.
+        // The undo command bypasses the dictionary.
         if !self.pack.undo_stroke.is_empty() && stroke == self.pack.undo_stroke {
-            self.translator.clear();
             return EngineOutput {
                 stroke: Some(stroke),
                 translations: Vec::new(),
-                undo: true,
+                undo: Some(self.undo()),
             };
         }
 
         let translations = self.translator.push(&self.pack.dict, stroke.clone());
-        EngineOutput { stroke: Some(stroke), translations, undo: false }
+        EngineOutput { stroke: Some(stroke), translations, undo: None }
+    }
+
+    /// Undo one step, as the pack's undo stroke does.
+    ///
+    /// One waiting stroke goes at a time, not all of them, so that a slip late
+    /// in a long outline does not cost the strokes before it.
+    pub fn undo(&mut self) -> Undo {
+        if self.translator.take_back() {
+            Undo::Waiting
+        } else {
+            Undo::Written
+        }
     }
 
     /// Forget the keys held so far, so that letting them go is no stroke. For a
@@ -202,7 +223,7 @@ mod tests {
             KeyP = "-T"
             KeyL = "-S"
         "#;
-        let dict = r#"{ "KAT": "cat", "HAT": "hat", "KAT/-S": "cats" }"#;
+        let dict = r#"{ "KAT": "cat", "HAT": "hat", "KAT/-S": "cats", "KA/KA/KA": "kakaka" }"#;
         Pack::from_strs(pack, layout, dict, None).unwrap()
     }
 
@@ -259,8 +280,21 @@ mod tests {
         let mut e = Engine::new(test_pack());
         let out = chord(&mut e, &["KeyG"]); // "*" alone
         assert_eq!(out.stroke.as_deref(), Some("*"));
-        assert!(out.undo);
+        assert_eq!(out.undo, Some(Undo::Written));
         assert!(out.translations.is_empty());
+    }
+
+    #[test]
+    fn undo_stroke_takes_back_the_last_waiting_stroke_only() {
+        let mut e = Engine::new(test_pack());
+        chord(&mut e, &["KeyK", "KeyC"]); // KA, waiting for KA/KA/KA
+        chord(&mut e, &["KeyK", "KeyC"]);
+        assert_eq!(e.pending(), ["KA", "KA"]);
+        assert_eq!(chord(&mut e, &["KeyG"]).undo, Some(Undo::Waiting));
+        assert_eq!(e.pending(), ["KA"]);
+        assert_eq!(chord(&mut e, &["KeyG"]).undo, Some(Undo::Waiting));
+        assert!(e.pending().is_empty());
+        assert_eq!(chord(&mut e, &["KeyG"]).undo, Some(Undo::Written));
     }
 
     #[test]

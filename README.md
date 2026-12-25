@@ -57,6 +57,8 @@ Four screens, in the sidebar:
 The drill is deliberately forgiving: a wrong answer never advances and never
 ends the run, it just reveals the chord on the keyboard. Recalling a chord is
 the hard part of steno, and hiding the answer after a miss only stalls you.
+Words can be skipped too, but a lesson only counts as finished once you have
+answered at least one of its words correctly.
 
 ## How steno works here
 
@@ -152,6 +154,8 @@ you last did something there yourself: pressed any other key, clicked, or
 switched windows. It works by sending backspaces, which would otherwise delete
 your own text. anysteno cannot notice a tap on a touchpad or touchscreen, a window
 that takes the focus by itself, or the extra keys of ISO and Japanese keyboards.
+A stroke that still waits for a longer entry can always be taken back, because
+nothing has been typed for it yet.
 
 ## Adding or customising a language
 
@@ -253,7 +257,7 @@ for the full design.
 your own Rust toolchain, install `just` yourself; the recipes are the same.
 
 ```sh
-nix-shell --run 'cargo test'      # 312 tests: 162 in steno-core, 150 in steno-app
+nix-shell --run 'cargo test'      # 322 tests: 165 in steno-core, 157 in steno-app
 nix-shell --run 'cargo clippy --all-targets'
 
 # The build without the key-suppressing backend is supported too, so it is

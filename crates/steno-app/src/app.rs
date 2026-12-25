@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use steno_core::{
     Curriculum, Engine, Entry, Formatter, KeyEvent, Output, Pack, ReverseIndex, Translation,
+    Undo,
 };
 
 use crate::platform::capture;
@@ -42,8 +43,8 @@ pub enum StenoEvent {
     Text(String),
     /// A stroke with no dictionary entry.
     NoMatch(String),
-    /// The pack's undo chord.
-    Undo,
+    /// The pack's undo chord, and what it removes.
+    Undo(Undo),
 }
 
 /// How a translation reads on screen: its Plover formatting applied (`c` for
@@ -534,7 +535,14 @@ impl Model {
         self.typing_status = partial.reason;
     }
 
+    /// The Undo button: the same step as the undo chord.
     pub fn undo(&mut self) {
+        if self.engine.undo() == Undo::Written {
+            self.undo_written();
+        }
+    }
+
+    fn undo_written(&mut self) {
         let before = self.formatter.text().to_string();
         let edit = self.formatter.undo();
         if let Err(partial) = self.type_edit(&edit) {
@@ -782,7 +790,7 @@ impl Model {
                 for event in events {
                     match event {
                         StenoEvent::Text(text) => self.emit(text),
-                        StenoEvent::Undo => self.undo(),
+                        StenoEvent::Undo(Undo::Written) => self.undo_written(),
                         _ => {}
                     }
                 }
@@ -819,8 +827,8 @@ fn collect(out: steno_core::EngineOutput, events: &mut Vec<StenoEvent>) {
     if let Some(stroke) = out.stroke {
         events.push(StenoEvent::Stroke(stroke));
     }
-    if out.undo {
-        events.push(StenoEvent::Undo);
+    if let Some(undo) = out.undo {
+        events.push(StenoEvent::Undo(undo));
     }
     for t in out.translations {
         push_translation(t, events);

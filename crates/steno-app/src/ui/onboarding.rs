@@ -24,7 +24,7 @@ pub fn handle_events(state: &mut WalkthroughState, events: &[StenoEvent]) {
                 state.answer = Some(Ok(crate::app::shown(translation)));
             }
             StenoEvent::NoMatch(stroke) => state.answer = Some(Err(stroke.clone())),
-            StenoEvent::Undo => state.answer = None,
+            StenoEvent::Undo(_) => state.answer = None,
         }
     }
 }

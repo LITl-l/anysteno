@@ -82,7 +82,7 @@ pub fn handle_events(state: &mut PracticeState, events: &[StenoEvent]) {
                     last.result = Err(stroke.clone());
                 }
             }
-            StenoEvent::Undo => {
+            StenoEvent::Undo(_) => {
                 if let Some(last) = state.feed.last_mut() {
                     last.result = Ok("(undo)".to_string());
                 }

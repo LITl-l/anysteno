@@ -34,7 +34,8 @@ pub struct LearnState {
     stats: SessionStats,
     started: Option<Instant>,
     feedback: Option<Feedback>,
-    /// Set when the final item is answered, so the summary can be shown.
+    /// Set when the final item is answered or skipped, so the summary can be
+    /// shown.
     completed: bool,
 }
 
@@ -58,20 +59,27 @@ impl LearnState {
         self.completed = false;
     }
 
-    /// Skip the current word. Returns `true` if that finished the lesson and
-    /// progress was recorded in `settings`.
+    /// Skip the current word. Returns `true` if progress was recorded in
+    /// `settings`.
     pub fn skip(&mut self, pack_code: &str, settings: &mut Settings) -> bool {
         let Some(drill) = self.drill.as_mut() else {
             return false;
         };
         drill.skip();
         self.feedback = None;
-        if drill.is_complete() && !self.completed {
-            self.completed = true;
+        drill.is_complete() && self.complete(pack_code, settings)
+    }
+
+    /// Show the summary, and record the lesson unless no word was answered
+    /// correctly: "done" would then only say that the learner had seen it.
+    /// Returns `true` if progress was recorded.
+    fn complete(&mut self, pack_code: &str, settings: &mut Settings) -> bool {
+        let first_time = !std::mem::replace(&mut self.completed, true);
+        let counts = first_time && self.stats.correct() > 0;
+        if counts {
             settings.mark_lesson_done(pack_code, self.lesson_index);
-            return true;
         }
-        false
+        counts
     }
 
     /// Judge a word that was left half written, as Space asks for.
@@ -84,7 +92,7 @@ impl LearnState {
     /// Forget the strokes of a word that needs more of them, without judging it.
     pub fn abandon_word(&mut self) {
         if let Some(drill) = self.drill.as_mut() {
-            drill.take_back();
+            drill.abandon_word();
         }
     }
 
@@ -163,16 +171,15 @@ pub fn handle_events(
                     Some(answer) => state.record(answer),
                     None => state.feedback = None,
                 }
-                if complete && !state.completed {
-                    state.completed = true;
-                    settings.mark_lesson_done(&pack.code, state.lesson_index);
-                    settings_changed = true;
+                if complete {
+                    settings_changed |= state.complete(&pack.code, settings);
                 }
             }
             // What the engine made of the strokes, which the drill has already
             // judged one by one.
             StenoEvent::Text(_) | StenoEvent::NoMatch(_) => {}
-            StenoEvent::Undo => {
+            // The strokes that wait here are the drill's own, not the engine's.
+            StenoEvent::Undo(_) => {
                 drill.take_back();
                 state.feedback = None;
             }
@@ -212,11 +219,22 @@ struct DrillPage {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+struct SummaryPage {
+    /// Lessons finished, of `total`.
+    done: usize,
+    total: usize,
+    /// Whether this lesson is one of them, from this run or an earlier one.
+    finished: bool,
+    has_next: bool,
+    stats: SessionStats,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum Page {
     Empty { pack: String, entries: usize },
     List { pack: String, done: usize, lessons: Vec<LessonRow> },
     Drill(DrillPage),
-    Summary { done: usize, total: usize, stats: SessionStats, has_next: bool },
+    Summary(SummaryPage),
 }
 
 fn page(m: &Model) -> Page {
@@ -230,12 +248,17 @@ fn page(m: &Model) -> Page {
         };
     }
     if state.completed {
-        return Page::Summary {
-            done: m.settings.lessons_done(&pack.code).min(curriculum.len()),
+        let done = m.settings.lessons_done(&pack.code);
+        let finished = state.lesson_index < done;
+        return Page::Summary(SummaryPage {
+            done: done.min(curriculum.len()),
             total: curriculum.len(),
+            finished,
+            // Progress is a count, so finishing the next lesson would mark this
+            // one as finished after all.
+            has_next: finished && state.lesson_index + 1 < curriculum.len(),
             stats: state.stats.clone(),
-            has_next: state.lesson_index + 1 < curriculum.len(),
-        };
+        });
     }
     if let Some(drill) = &state.drill {
         return Page::Drill(DrillPage {
@@ -296,12 +319,7 @@ pub fn page_view(store: Store) -> impl IntoElement {
                 lessons,
             } => lesson_list(store, &t, &pack, done, lessons),
             Page::Drill(d) => drill_view(store, &t, d),
-            Page::Summary {
-                done,
-                total,
-                stats,
-                has_next,
-            } => summary(store, &t, done, total, &stats, has_next),
+            Page::Summary(s) => summary(store, &t, s),
         }
     }))
 }
@@ -453,16 +471,9 @@ fn drill_view(store: Store, t: &Theme, d: DrillPage) -> View {
         )
 }
 
-fn summary(
-    store: Store,
-    t: &Theme,
-    done: usize,
-    total: usize,
-    stats: &SessionStats,
-    has_next: bool,
-) -> View {
+fn summary(store: Store, t: &Theme, s: SummaryPage) -> View {
     let mut actions = row();
-    if has_next {
+    if s.has_next {
         actions = actions.child(button(t, "Next lesson", move || {
             store.write(|m| {
                 let next = m.learn.lesson_index() + 1;
@@ -479,15 +490,30 @@ fn summary(
         }))
         .child(button(t, "All lessons", move || store.write(|m| m.end_lesson())));
 
+    let answered = s.stats.correct() > 0;
+    let mut headline = view().items_center().gap(px(SPACE_SM));
+    headline = if answered {
+        headline.child(label("Lesson complete", font::DISPLAY, t.ok))
+    } else {
+        let standing = if s.finished {
+            "This lesson still counts as finished from before."
+        } else {
+            "This lesson does not count as finished yet. One right answer is enough."
+        };
+        headline
+            .child(label("No word answered correctly", font::DISPLAY, t.mid))
+            .child(label(standing, font::BODY, t.text))
+    };
+
     // Sit the summary a little above centre rather than pinned to the top of
     // an otherwise empty panel.
     view()
         .flex_1()
         .items_center()
         .child(view().flex_grow(0.22))
-        .child(label("Lesson complete", font::DISPLAY, t.ok))
+        .child(headline)
         .child(space(SPACE_SM))
-        .child(muted(t, &format!("{done} of {total} lessons finished")))
+        .child(muted(t, &format!("{} of {} lessons finished", s.done, s.total)))
         .child(space(SPACE_LG))
         .child(
             card(t).child(
@@ -497,9 +523,9 @@ fn summary(
                         row()
                             .gap(px(SPACE_LG))
                             .items_start()
-                            .child(stat(t, &fmt_wpm(stats), "wpm"))
-                            .child(stat(t, &fmt_accuracy(stats), "accuracy"))
-                            .child(stat(t, &stats.strokes().to_string(), "strokes")),
+                            .child(stat(t, &fmt_wpm(&s.stats), "wpm"))
+                            .child(stat(t, &fmt_accuracy(&s.stats), "accuracy"))
+                            .child(stat(t, &s.stats.strokes().to_string(), "strokes")),
                     )
                     .child(actions),
             ),

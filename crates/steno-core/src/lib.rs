@@ -59,7 +59,7 @@ pub mod stroke;
 
 pub use chord::ChordAccumulator;
 pub use dictionary::{Dictionary, Translation, Translator};
-pub use engine::{Engine, EngineOutput, KeyEvent};
+pub use engine::{Engine, EngineOutput, KeyEvent, Undo};
 pub use format::{display, format, Formatter, Output};
 pub use layout::Layout;
 pub use lesson::{Answer, Curriculum, Drill, DrillOutcome, Lesson, LessonItem};
