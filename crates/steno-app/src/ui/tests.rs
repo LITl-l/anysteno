@@ -7,21 +7,26 @@
 //! (the app then reads the printed key). Multi-key chords and held-key
 //! highlighting are covered against the model below.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver};
 use nsh_core::element::Root;
 use nsh_core::platform::{Idiom, Os};
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
-use steno_core::{Curriculum, KeyEvent, Pack};
+use rdev::{EventType, Key};
+use steno_core::{Curriculum, Pack};
 
 mod compat;
 
 use super::keyboard::{Board, KeyState};
 use crate::app::{boot, Model};
-use crate::platform::capture::{Capture, Status};
+use crate::platform::capture::{Capture, Status, Tap};
+use crate::platform::inject::{Injector, Press};
 use crate::state::{Paths, Screen, Settings};
 use crate::ui::theme::ThemeMode;
 
@@ -622,7 +627,7 @@ fn typing_in_a_field_never_chords() {
 // Always on a fake capture: a real one would take the keyboard of whoever runs
 // the tests.
 
-fn refused_observer(_: Sender<steno_core::KeyEvent>) -> Receiver<String> {
+fn refused_observer(_: Tap) -> Receiver<String> {
     let (report, failure) = unbounded();
     report.send("no display".to_string()).unwrap();
     failure
@@ -721,48 +726,64 @@ fn a_key_still_down_on_return_writes_nothing() {
 /// pressed anew each time it repeats.
 #[test]
 fn a_captured_key_still_down_on_return_writes_nothing() {
-    let dir = profile("model-captured-return", Some(&system_wide()));
-    let mut m = Model::new(boot(Paths::at(dir)));
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    assert_eq!(m.held(), ["A"]);
-    m.navigate(Screen::Settings);
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    m.navigate(Screen::Practice);
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    assert!(m.held().is_empty());
-    m.captured(vec![KeyEvent::up("KeyC")]);
-    assert_eq!((m.output().as_str(), m.practice.feed.len()), ("", 0));
+    let mut desk = Desk::new("model-captured-return", "", &system_wide());
+    desk.play(&[('+', Key::KeyC)]);
+    assert_eq!(desk.model.held(), ["A"]);
+    for screen in [Screen::Settings, Screen::Practice] {
+        desk.model.navigate(screen);
+        desk.play(&[('+', Key::KeyC)]);
+        desk.play(&[('+', Key::KeyC)]);
+        assert!(desk.model.held().is_empty(), "on {screen:?}");
+    }
+    desk.play(&[('-', Key::KeyC)]);
+    assert_eq!((desk.document.text().as_str(), desk.model.practice.feed.len()), ("", 0));
 
     // Let go, it chords again.
-    m.captured(vec![KeyEvent::down("KeyC"), KeyEvent::up("KeyC")]);
-    assert_eq!(m.practice.feed.len(), 1);
+    desk.chord(&[Key::KeyC]);
+    assert_eq!(desk.model.practice.feed.len(), 1);
+}
+
+/// The other way round: a key that went down on another screen belongs to the
+/// application until it comes up.
+#[test]
+fn a_captured_key_that_went_down_elsewhere_is_no_part_of_a_chord() {
+    let mut desk = Desk::new("model-captured-before", "", &system_wide());
+    desk.model.navigate(Screen::Settings);
+    desk.play(&[]);
+    desk.play(&[('+', Key::KeyC)]);
+    desk.model.navigate(Screen::Practice);
+    desk.play(&[]);
+    desk.play(&[('+', Key::KeyC)]);
+    assert!(desk.model.held().is_empty());
+    desk.play(&[('-', Key::KeyC)]);
+    assert!(desk.model.practice.feed.is_empty());
 }
 
 #[test]
 fn a_captured_key_let_go_on_another_screen_chords_again() {
-    let dir = profile("model-captured-left", Some(&system_wide()));
-    let mut m = Model::new(boot(Paths::at(dir)));
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    m.navigate(Screen::Dictionary);
-    assert!(m.held().is_empty());
-    m.captured(vec![KeyEvent::up("KeyC")]);
-    m.navigate(Screen::Practice);
-    m.captured(vec![KeyEvent::down("KeyC"), KeyEvent::up("KeyC")]);
-    assert_eq!(m.practice.feed.len(), 1);
+    let mut desk = Desk::new("model-captured-left", "", &system_wide());
+    desk.play(&[('+', Key::KeyC)]);
+    desk.model.navigate(Screen::Dictionary);
+    assert!(desk.model.held().is_empty());
+    desk.play(&[('-', Key::KeyC)]);
+    desk.model.navigate(Screen::Practice);
+    desk.play(&[]);
+    desk.chord(&[Key::KeyC]);
+    assert_eq!(desk.model.practice.feed.len(), 1);
 }
 
 #[test]
 fn switching_translation_off_and_on_drops_the_key_that_was_down() {
-    let dir = profile("model-toggle", Some(&system_wide()));
-    let mut m = Model::new(boot(Paths::at(dir)));
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    m.set_enabled(false);
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    m.set_enabled(true);
-    m.captured(vec![KeyEvent::down("KeyC")]);
-    assert!(m.held().is_empty());
-    m.captured(vec![KeyEvent::up("KeyC")]);
-    assert_eq!((m.output().as_str(), m.practice.feed.len()), ("", 0));
+    let mut desk = Desk::new("model-toggle", "", &system_wide());
+    desk.play(&[('+', Key::KeyC)]);
+    for on in [false, true] {
+        desk.model.set_enabled(on);
+        desk.play(&[]);
+        desk.play(&[('+', Key::KeyC)]);
+        assert!(desk.model.held().is_empty(), "with translation {on}");
+    }
+    desk.play(&[('-', Key::KeyC)]);
+    assert_eq!((desk.document.text().as_str(), desk.model.practice.feed.len()), ("", 0));
 }
 
 #[test]
@@ -996,4 +1017,108 @@ fn chords_still_arrive_after_any_button() {
         app.wait_for(&format!("text:{strokes}"))
             .unwrap_or_else(|e| panic!("after {button}: {e}"));
     }
+}
+
+// --- typing into another application ----------------------------------------------
+
+/// The other application, reduced to a document with the cursor at its end.
+#[derive(Clone, Default)]
+struct Document(Rc<RefCell<String>>);
+
+impl Document {
+    fn text(&self) -> String {
+        self.0.borrow().clone()
+    }
+
+    fn press(&self, press: Press) {
+        let mut text = self.0.borrow_mut();
+        match press {
+            Press::Char(c) => text.push(c),
+            Press::Return => text.push('\n'),
+            Press::Tab => text.push('\t'),
+            Press::Backspace => {
+                text.pop();
+            }
+        }
+    }
+}
+
+/// A model that types into a [`Document`], and the hands that chord it.
+struct Desk {
+    model: Model,
+    document: Document,
+    hands: Box<dyn FnMut(EventType) -> bool>,
+}
+
+impl Desk {
+    fn new(name: &str, document: &str, settings: &str) -> Self {
+        let dir = profile(name, Some(settings));
+        let (capture, grab) = Capture::fake(refused_observer);
+        // A dropped sender would say that the grab has ended.
+        std::mem::forget(grab);
+        let other = Document(Rc::new(RefCell::new(document.to_string())));
+        let keys = {
+            let other = other.clone();
+            Box::new(move |press| {
+                other.press(press);
+                Ok(())
+            })
+        };
+        let injector = Injector::with_keys(keys, Arc::clone(&capture.gate));
+        let hands = Box::new(capture.hands());
+        let mut model = Model::new(boot(Paths::at(dir)))
+            .with_capture(capture)
+            .with_injector(injector);
+        model.tick();
+        Desk {
+            model,
+            document: other,
+            hands,
+        }
+    }
+
+    /// Play `+KeyS` / `-KeyS` events, and let the app act on them.
+    fn play(&mut self, events: &[(char, Key)]) {
+        for (way, key) in events {
+            (self.hands)(match way {
+                '+' => EventType::KeyPress(*key),
+                _ => EventType::KeyRelease(*key),
+            });
+        }
+        self.model.tick();
+    }
+
+    fn chord(&mut self, keys: &[Key]) {
+        let down = keys.iter().map(|k| ('+', *k));
+        let up = keys.iter().map(|k| ('-', *k));
+        self.play(&down.chain(up).collect::<Vec<_>>());
+    }
+}
+
+const KAT: [Key; 3] = [Key::KeyS, Key::KeyC, Key::KeyP];
+
+#[test]
+fn a_shortcut_on_chord_keys_types_nothing_and_the_next_word_is_whole() {
+    let mut desk = Desk::new("desk-shortcut", "one two three", &system_wide());
+    desk.play(&[
+        ('+', Key::ControlLeft),
+        ('+', Key::KeyC),
+        ('-', Key::KeyC),
+        ('-', Key::ControlLeft),
+    ]);
+    assert_eq!(desk.document.text(), "one two three");
+    assert!(desk.model.practice.feed.is_empty(), "no stroke");
+    desk.chord(&KAT);
+    assert_eq!(desk.document.text(), "one two three cat");
+}
+
+#[test]
+fn a_modifier_in_the_middle_of_a_chord_leaves_no_key_held() {
+    let mut desk = Desk::new("desk-mid-chord", "", &system_wide());
+    desk.play(&[('+', Key::KeyS), ('+', Key::KeyC), ('+', Key::ShiftRight)]);
+    assert!(desk.model.held().is_empty());
+    desk.play(&[('-', Key::KeyS), ('-', Key::KeyC), ('-', Key::ShiftRight)]);
+    assert_eq!(desk.document.text(), "");
+    desk.chord(&KAT);
+    assert_eq!(desk.document.text(), " cat");
 }

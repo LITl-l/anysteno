@@ -142,8 +142,10 @@ gives the reason. If watching fails too, which on Linux happens without an X
 display, the Practice screen says that no keys are being captured.
 
 Keys anysteno does not chord are *never* taken. Escape, modifiers, Tab, function
-keys and any unbound letter always reach the system, so a capture can't leave
-you unable to switch away.
+keys and any unbound letter always reach the system, and so does every key you
+press while Ctrl, Alt, Super or Shift is down. Shortcuts keep working, Shift and
+a letter types a capital by hand, and a capture can't leave you unable to switch
+away.
 
 ## Adding or customising a language
 

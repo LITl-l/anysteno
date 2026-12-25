@@ -156,6 +156,21 @@ marked wrong.
   function keys — always passes through, so a capture cannot trap the user; and
   a poisoned lock resolves to "pass the key on", because letting a keystroke
   through is an annoyance while swallowing one is not.
+- **A key pressed under a modifier belongs to the other application.** Taking it
+  would eat shortcuts, and the chord it completes would be typed as shortcuts
+  too. A modifier that joins a chord voids it. Shift counts as a modifier,
+  because the application capitalises what is typed while it is held, so the
+  page and the application would disagree; Plover passes it on as well.
+  `route::Router` decides this per key press and lets every key-up follow its
+  key-down, since an application that sees only one of them has a stuck key.
+- **Typing and the user's own key presses take turns.** They happen on different
+  threads. A `Gate` between them holds a key press back until the text chorded
+  before it has been typed (on Linux, for at most a second), so Ctrl+A selects
+  the whole word and not half of it. No key is typed while a modifier is down.
+  Text caught by a modifier anyway is dropped, not typed later: by then the
+  shortcut may have selected something it would replace. Windows and macOS
+  cannot wait, because the hook would block the very typing it waits for or be
+  switched off for being slow, so there a fast shortcut can cost a word.
 - **Grab is confirmed by the absence of failure, and only until it fails.** There
   is no success signal, so the status stays `NotStarted` until a grace period
   passes with no error, and only then becomes `Suppressing`. Grab can still fail

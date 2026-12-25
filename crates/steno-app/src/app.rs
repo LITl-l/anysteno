@@ -13,7 +13,7 @@
 //! change (`ui::Store`); key events and a capture poll timer are the only
 //! things that drive it besides button presses.
 
-use std::collections::HashSet;
+use std::sync::Arc;
 
 use steno_core::{
     Curriculum, Engine, Entry, Formatter, KeyEvent, Output, Pack, ReverseIndex, Translation,
@@ -22,6 +22,7 @@ use steno_core::{
 use crate::platform::capture;
 use crate::platform::inject::Injector;
 use crate::platform::keymap::{is_layout_name, is_space, nsh_key_name};
+use crate::platform::route::Captured;
 use crate::state::{load_packs, LoadedPacks, LoadedSettings, Mode, Paths, Screen, Settings};
 use crate::ui::learn::LearnState;
 use crate::ui::lookup::LookupState;
@@ -101,9 +102,6 @@ pub struct Model {
 
     capture: Option<capture::Capture>,
     injector: Option<Injector>,
-    /// Keys the global capture has reported down and not yet up. It reports
-    /// auto-repeat as further presses, so only this tells the two apart.
-    captured_down: HashSet<String>,
 
     /// Renders what is written on the Practice screen with the pack's Plover
     /// formatting, and remembers each step so undo removes exactly that.
@@ -175,7 +173,6 @@ impl Model {
             index,
             capture: None,
             injector: None,
-            captured_down: HashSet::new(),
             formatter,
             walkthrough: WalkthroughState::default(),
             learn: LearnState::default(),
@@ -195,6 +192,14 @@ impl Model {
     #[cfg(test)]
     pub fn with_capture(mut self, capture: capture::Capture) -> Self {
         self.capture = Some(capture);
+        self
+    }
+
+    /// Stands in for the injector, which would type into whatever has the
+    /// focus.
+    #[cfg(test)]
+    pub fn with_injector(mut self, injector: Injector) -> Self {
+        self.injector = Some(injector);
         self
     }
 
@@ -607,15 +612,20 @@ impl Model {
             // drain anything the thread queued so the channel can't grow
             // without bound.
             self.sync_suppression(false);
-            let batch = self.drain_capture();
-            self.captured(batch);
+            if let Some(c) = &self.capture {
+                while c.events.try_recv().is_ok() {
+                    c.gate.done();
+                }
+            }
             return false;
         }
 
         let mut changed = false;
         if self.capture.is_none() {
-            self.capture = Some(capture::spawn());
-            match Injector::new() {
+            let capture = capture::spawn();
+            let injector = Injector::new(Arc::clone(&capture.gate));
+            self.capture = Some(capture);
+            match injector {
                 Ok(injector) => self.injector = Some(injector),
                 Err(e) => self.status = e.to_string(),
             }
@@ -649,40 +659,34 @@ impl Model {
         // the user leaves this mode, every key goes back to the OS.
         self.sync_suppression(true);
 
-        let batch = self.drain_capture();
-        self.captured(batch) || changed
-    }
-
-    fn drain_capture(&self) -> Vec<KeyEvent> {
-        self.capture
-            .as_ref()
-            .map(|c| c.events.try_iter().collect())
-            .unwrap_or_default()
-    }
-
-    /// Keys from the global capture, in order. Returns whether anything
-    /// changed that the screen shows.
-    pub(crate) fn captured(&mut self, mut batch: Vec<KeyEvent>) -> bool {
-        // Kept up on every screen, or a key held while Practice was left and
-        // reopened would start a chord with its next repeat.
-        batch.retain(|ev| {
-            if ev.pressed {
-                self.captured_down.insert(ev.physical.clone())
-            } else {
-                self.captured_down.remove(&ev.physical);
-                true
+        // Only what is waiting now: keys that arrive while this types wait for
+        // the next poll, or a fast writer would keep the window from drawing.
+        let waiting = self.capture.as_ref().map_or(0, |c| c.events.len());
+        for _ in 0..waiting {
+            let Some(event) = self.capture.as_ref().and_then(|c| c.events.try_recv().ok()) else {
+                break;
+            };
+            self.captured(event);
+            // Only now, with its text typed: a key press the user made after
+            // this one may be waiting for it.
+            if let Some(c) = &self.capture {
+                c.gate.done();
             }
-        });
-        if batch.is_empty() || !self.system_wide() {
-            return false;
+            changed = true;
         }
+        changed
+    }
+
+    /// Act on one event of the global capture.
+    fn captured(&mut self, event: Captured) {
+        let key = match event {
+            Captured::Down(key) => KeyEvent::down(key),
+            Captured::Up(key) => KeyEvent::up(key),
+            Captured::Voided => return self.engine.abandon_chord(),
+        };
         let mut events = Vec::new();
-        for ev in batch {
-            let out = self.engine.on_key(&ev);
-            collect(out, &mut events);
-        }
+        collect(self.engine.on_key(&key), &mut events);
         self.dispatch(&events);
-        true
     }
 
     /// Feed the active screen.

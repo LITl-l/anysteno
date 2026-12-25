@@ -4,8 +4,12 @@
 //! Construction can fail (e.g. missing macOS Accessibility permission or no
 //! display); callers surface that instead of crashing.
 
+use std::sync::Arc;
+
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use steno_core::Output;
+
+use super::gate::Gate;
 
 /// One key press as the focused application should see it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,29 +26,37 @@ type Keys = Box<dyn FnMut(Press) -> anyhow::Result<()>>;
 
 pub struct Injector {
     keys: Keys,
+    gate: Arc<Gate>,
 }
 
 impl Injector {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(gate: Arc<Gate>) -> anyhow::Result<Self> {
         let mut enigo = Enigo::new(&Settings::default())
             .map_err(|e| anyhow::anyhow!("cannot access keyboard output: {e}"))?;
-        Ok(Self::with_keys(Box::new(move |press| {
-            perform(&mut enigo, press)
-        })))
+        let keys = Box::new(move |press| perform(&mut enigo, press));
+        Ok(Self::with_keys(keys, gate))
     }
 
-    pub fn with_keys(keys: Keys) -> Self {
-        Self { keys }
+    pub fn with_keys(keys: Keys, gate: Arc<Gate>) -> Self {
+        Self { keys, gate }
     }
 
     /// Make the focused application follow a formatter edit.
+    ///
+    /// Stops for good at a modifier key instead of waiting for it to be let go:
+    /// by then the shortcut may have selected the user's text or moved to
+    /// another window, and the rest of the edit would land there.
     pub fn send(&mut self, edit: &Output) -> anyhow::Result<()> {
         for press in presses(edit) {
-            (self.keys)(press)?;
+            self.gate
+                .type_key(|| (self.keys)(press))
+                .unwrap_or_else(|| Err(anyhow::anyhow!("typing stopped: {MODIFIER}")))?;
         }
         Ok(())
     }
 }
+
+const MODIFIER: &str = "Ctrl, Alt, Super or Shift was held down";
 
 /// The key presses that perform `edit`.
 fn presses(edit: &Output) -> impl Iterator<Item = Press> + '_ {
@@ -89,12 +101,49 @@ fn key_delay_ms(c: char) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn edit(backspaces: usize, text: &str) -> Output {
         Output {
             backspaces,
             text: text.to_string(),
         }
+    }
+
+    /// An injector that types into the returned list, and `on_press`, which
+    /// runs after every key.
+    fn typist(
+        gate: &Arc<Gate>,
+        on_press: impl Fn(usize) + 'static,
+    ) -> (Injector, Rc<RefCell<Vec<Press>>>) {
+        let typed = Rc::new(RefCell::new(Vec::new()));
+        let keys = {
+            let typed = Rc::clone(&typed);
+            Box::new(move |press| {
+                typed.borrow_mut().push(press);
+                on_press(typed.borrow().len());
+                Ok(())
+            })
+        };
+        (Injector::with_keys(keys, Arc::clone(gate)), typed)
+    }
+
+    #[test]
+    fn typing_stops_at_a_modifier_and_does_not_resume() {
+        let gate = Arc::new(Gate::default());
+        let (mut injector, typed) = typist(&gate, {
+            let gate = Arc::clone(&gate);
+            move |count| gate.set_modifier(count == 2)
+        });
+        let error = injector.send(&edit(0, " cat")).unwrap_err();
+        assert!(error.to_string().contains("Ctrl"), "{error}");
+        assert_eq!(*typed.borrow(), [Press::Char(' '), Press::Char('c')]);
+
+        gate.set_modifier(false);
+        injector.send(&edit(1, "")).unwrap();
+        assert_eq!(typed.borrow().last(), Some(&Press::Backspace));
+        assert_eq!(typed.borrow().len(), 3, "the rest of the word is not typed later");
     }
 
     #[test]

@@ -14,21 +14,24 @@
 //!   the app says so rather than pretending otherwise. On Linux this is XRecord,
 //!   so without an X display neither backend runs.
 //!
-//! Only keys the active pack actually chords are ever consumed. Everything else
-//! — Escape, modifiers, Tab, function keys, unbound letters — always passes
-//! through, so the keyboard can never be "captured" to the point where the user
-//! cannot switch away or quit.
+//! Only keys the active pack actually chords are ever consumed, and only while no
+//! modifier is down. Everything else — Escape, modifiers, shortcuts, Tab,
+//! function keys, unbound letters — passes through, so the keyboard can never be
+//! "captured" to the point where the user cannot switch away or quit. The rules
+//! are in [`route`](super::route).
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 use rdev::EventType;
-use steno_core::KeyEvent;
 
+use super::gate::{Gate, PATIENCE};
 use super::keymap::rdev_key_name;
+use super::route::{Captured, Router};
 
 /// How long to let `rdev::grab` fail before believing it is running.
 ///
@@ -36,7 +39,7 @@ use super::keymap::rdev_key_name;
 /// otherwise blocks. There is no success signal to wait for, so the absence of
 /// an error is the only evidence available — but it has to be given time to
 /// arrive, or the UI would promise suppression and then take it back.
-const GRAB_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+const GRAB_GRACE: Duration = Duration::from_millis(1500);
 
 /// Decides which physical keys the capture thread consumes.
 ///
@@ -66,16 +69,12 @@ impl Policy {
         self.active.store(active, Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(feature = "suppress"), allow(dead_code))]
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
 
-    /// Should this key be taken from the focused application?
-    ///
-    /// Only the grab backend consults this, so a build without the `suppress`
-    /// feature never calls it — but it stays compiled and tested either way.
-    #[cfg_attr(not(feature = "suppress"), allow(dead_code))]
+    /// Should this key be taken from the focused application, as far as the
+    /// pack is concerned?
     pub fn consumes(&self, physical: &str) -> bool {
         if !self.is_active() {
             return false;
@@ -106,48 +105,145 @@ pub enum Status {
 
 /// A running global capture.
 pub struct Capture {
-    pub events: Receiver<KeyEvent>,
+    /// Call [`Gate::done`] once per event, after acting on it.
+    pub events: Receiver<Captured>,
     pub policy: Arc<Policy>,
+    pub gate: Arc<Gate>,
     status: Status,
     /// Why the backend in use failed. Its thread owns the only sender, so a
     /// disconnect means the thread has ended.
     failure: Receiver<String>,
     /// Kept so the observing fallback can be started later.
-    sender: Sender<KeyEvent>,
+    tap: Tap,
     /// A field so that tests can fall back without listening to a real desktop.
-    start_observer: fn(Sender<KeyEvent>) -> Receiver<String>,
-    started: std::time::Instant,
+    start_observer: fn(Tap) -> Receiver<String>,
+    started: Instant,
+}
+
+/// What a backend needs to report to the app.
+#[derive(Clone)]
+pub struct Tap {
+    events: Sender<Captured>,
+    policy: Arc<Policy>,
+    gate: Arc<Gate>,
+}
+
+impl Tap {
+    fn new() -> (Self, Receiver<Captured>) {
+        let (events, received) = unbounded();
+        let tap = Tap {
+            events,
+            policy: Arc::new(Policy::new()),
+            gate: Arc::new(Gate::default()),
+        };
+        (tap, received)
+    }
+
+    fn report(&self, event: Captured) {
+        self.gate.sent();
+        let _ = self.events.send(event);
+    }
+}
+
+/// Turns what one backend hears into reports.
+struct Listener {
+    tap: Tap,
+    router: Router,
+    /// Whether the backend also hears the keys anysteno types.
+    hears_typing: bool,
+    /// How long an event may be held up. Zero for a backend that only hears
+    /// of keys the application already has.
+    patience: Duration,
+}
+
+impl Listener {
+    #[cfg_attr(not(feature = "suppress"), allow(dead_code))]
+    fn grabbing(tap: Tap) -> Self {
+        Self {
+            tap,
+            router: Router::default(),
+            // evdev is below the display server that typed keys go to.
+            hears_typing: !cfg!(target_os = "linux"),
+            patience: PATIENCE,
+        }
+    }
+
+    fn observing(tap: Tap) -> Self {
+        Self {
+            tap,
+            router: Router::default(),
+            hears_typing: true,
+            patience: Duration::ZERO,
+        }
+    }
+
+    /// Returns whether to keep the event from the focused application.
+    fn hear(&mut self, event: &EventType) -> bool {
+        let (key, pressed) = match event {
+            EventType::KeyPress(key) => (key, true),
+            EventType::KeyRelease(key) => (key, false),
+            // A click can move the focus away from text still being typed.
+            EventType::ButtonPress(_) => {
+                self.tap.gate.wait_for_text(self.patience);
+                return false;
+            }
+            _ => return false,
+        };
+        // Only the press: the key-up of a chord key must be heard even while
+        // the chord before it is being typed.
+        if pressed && self.hears_typing && self.tap.gate.is_echo() {
+            return false;
+        }
+        let name = rdev_key_name(*key);
+        let chords = self.tap.policy.consumes(&name);
+        let verdict = self.router.key(&name, pressed, chords);
+        if verdict.app_acts {
+            self.tap.gate.wait_for_text(self.patience);
+        }
+        self.tap.gate.set_modifier(self.router.modifier_held());
+        if let Some(report) = verdict.report {
+            self.tap.report(report);
+        }
+        verdict.take
+    }
 }
 
 /// Start capturing. Returns immediately; keep calling [`Capture::poll`] for as
 /// long as the capture is in use, because a backend can fail at any time.
 pub fn spawn() -> Capture {
-    let (tx, rx) = unbounded();
-    let policy = Arc::new(Policy::new());
-    let (failure_tx, failure_rx) = unbounded::<String>();
-
+    let (tap, events) = Tap::new();
+    let (failure_tx, failure) = unbounded::<String>();
     {
-        let tx = tx.clone();
-        let policy = Arc::clone(&policy);
+        let tap = tap.clone();
         thread::spawn(move || {
-            if let Some(err) = grab_loop(tx, policy) {
+            if let Some(err) = grab_loop(tap) {
                 let _ = failure_tx.send(err);
             }
         });
     }
-
-    Capture {
-        events: rx,
-        policy,
-        status: Status::NotStarted,
-        failure: failure_rx,
-        sender: tx,
-        start_observer: observe,
-        started: std::time::Instant::now(),
-    }
+    Capture::new(tap, events, failure, observe, Instant::now())
 }
 
 impl Capture {
+    fn new(
+        tap: Tap,
+        events: Receiver<Captured>,
+        failure: Receiver<String>,
+        start_observer: fn(Tap) -> Receiver<String>,
+        started: Instant,
+    ) -> Self {
+        Capture {
+            events,
+            policy: Arc::clone(&tap.policy),
+            gate: Arc::clone(&tap.gate),
+            status: Status::NotStarted,
+            failure,
+            tap,
+            start_observer,
+            started,
+        }
+    }
+
     /// Keep the status true to what the backend is doing. Cheap; intended to
     /// be called on every capture poll.
     pub fn poll(&mut self) {
@@ -168,7 +264,7 @@ impl Capture {
         match &self.status {
             // `Suppressing` only means that grab has not failed so far.
             Status::NotStarted | Status::Suppressing => {
-                self.failure = (self.start_observer)(self.sender.clone());
+                self.failure = (self.start_observer)(self.tap.clone());
                 self.status = Status::Observing(reason);
             }
             // Grab's reason stays in front: it is usually the one the user can
@@ -190,28 +286,34 @@ impl Capture {
     /// The returned sender plays the grab thread: send a reason to refuse, drop
     /// it to end without one.
     #[cfg(test)]
-    pub fn fake(start_observer: fn(Sender<KeyEvent>) -> Receiver<String>) -> (Self, Sender<String>) {
-        let (sender, events) = unbounded();
+    pub fn fake(start_observer: fn(Tap) -> Receiver<String>) -> (Self, Sender<String>) {
+        let (tap, events) = Tap::new();
         let (grab, failure) = unbounded();
-        let capture = Capture {
-            events,
-            policy: Arc::new(Policy::new()),
-            status: Status::NotStarted,
-            failure,
-            sender,
-            start_observer,
-            started: std::time::Instant::now() - GRAB_GRACE,
-        };
-        (capture, grab)
+        let started = Instant::now() - GRAB_GRACE;
+        (Capture::new(tap, events, failure, start_observer, started), grab)
+    }
+
+    /// The user's hands on the keyboard of a [`fake`](Capture::fake) capture
+    /// that grabs.
+    #[cfg(test)]
+    pub fn hands(&self) -> impl FnMut(EventType) -> bool {
+        let mut listener = Listener::grabbing(self.tap.clone());
+        // The test plays both sides on one thread, so waiting would only time
+        // out.
+        listener.patience = Duration::ZERO;
+        move |event| listener.hear(&event)
     }
 }
 
 /// Start the observe-only backend, used when grab failed. Returns where its own
 /// failure will be reported.
-fn observe(tx: Sender<KeyEvent>) -> Receiver<String> {
+fn observe(tap: Tap) -> Receiver<String> {
     let (failure_tx, failure_rx) = unbounded();
     thread::spawn(move || {
-        let callback = move |event: rdev::Event| forward(&tx, &event);
+        let mut listener = Listener::observing(tap);
+        let callback = move |event: rdev::Event| {
+            listener.hear(&event.event_type);
+        };
         if let Err(err) = rdev::listen(callback) {
             let _ = failure_tx.send(describe_listen_error(&format!("{err:?}")));
         }
@@ -221,21 +323,14 @@ fn observe(tx: Sender<KeyEvent>) -> Receiver<String> {
 
 /// Run `rdev::grab`, which blocks for as long as it is capturing. Returns
 /// `Some(reason)` if it failed, `None` if it ended without an error.
-fn grab_loop(tx: Sender<KeyEvent>, policy: Arc<Policy>) -> Option<String> {
+fn grab_loop(tap: Tap) -> Option<String> {
     #[cfg(feature = "suppress")]
     {
+        // rdev asks for `Fn` on Linux.
+        let listener = std::cell::RefCell::new(Listener::grabbing(tap));
         let callback = move |event: rdev::Event| -> Option<rdev::Event> {
-            let name = match event.event_type {
-                EventType::KeyPress(key) | EventType::KeyRelease(key) => rdev_key_name(key),
-                // Mouse and scroll events are never ours to take.
-                _ => return Some(event),
-            };
-            forward(&tx, &event);
-            if policy.consumes(&name) {
-                None
-            } else {
-                Some(event)
-            }
+            let take = listener.borrow_mut().hear(&event.event_type);
+            (!take).then_some(event)
         };
         match rdev::grab(callback) {
             Ok(()) => None,
@@ -244,7 +339,7 @@ fn grab_loop(tx: Sender<KeyEvent>, policy: Arc<Policy>) -> Option<String> {
     }
     #[cfg(not(feature = "suppress"))]
     {
-        let _ = (tx, policy);
+        let _ = tap;
         Some("this build has the `suppress` feature turned off".to_string())
     }
 }
@@ -277,18 +372,6 @@ fn describe_listen_error(raw: &str) -> String {
         return "it needs an X11 display (XWayland counts) with the XRecord extension".to_string();
     }
     raw.to_string()
-}
-
-fn forward(tx: &Sender<KeyEvent>, event: &rdev::Event) {
-    match event.event_type {
-        EventType::KeyPress(key) => {
-            let _ = tx.send(KeyEvent::down(rdev_key_name(key)));
-        }
-        EventType::KeyRelease(key) => {
-            let _ = tx.send(KeyEvent::up(rdev_key_name(key)));
-        }
-        _ => {}
-    }
 }
 
 #[cfg(test)]
@@ -373,20 +456,20 @@ mod tests {
 
     const DENIED: &str = "no permission to read /dev/input";
 
-    fn healthy_observer(_: Sender<KeyEvent>) -> Receiver<String> {
+    fn healthy_observer(_: Tap) -> Receiver<String> {
         let (report, failure) = unbounded();
         // Dropping the sender would say that the observer has ended.
         std::mem::forget(report);
         failure
     }
 
-    fn refused_observer(_: Sender<KeyEvent>) -> Receiver<String> {
+    fn refused_observer(_: Tap) -> Receiver<String> {
         let (report, failure) = unbounded();
         report.send("no X11 display".to_string()).unwrap();
         failure
     }
 
-    fn silently_ended_observer(_: Sender<KeyEvent>) -> Receiver<String> {
+    fn silently_ended_observer(_: Tap) -> Receiver<String> {
         unbounded().1
     }
 
@@ -398,7 +481,7 @@ mod tests {
     #[test]
     fn suppression_is_not_claimed_until_grab_had_time_to_refuse() {
         let (mut capture, _grab) = Capture::fake(healthy_observer);
-        capture.started = std::time::Instant::now();
+        capture.started = Instant::now();
         assert_eq!(polled(&mut capture), Status::NotStarted);
     }
 
