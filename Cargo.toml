@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["fairenemo <fairenemo@gmail.com>"]
-repository = "https://github.com/fairenemo/anysteno"
+repository = "https://github.com/LITl-l/anysteno"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
