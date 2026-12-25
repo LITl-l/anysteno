@@ -199,7 +199,19 @@ marked wrong.
 - **Output goes through the formatter, and the formatter's edits are what get
   typed.** The Practice page is the formatter's text; injection sends each step's
   backspaces and new text, so undo and retro operators (`{*-|}`) correct the
-  other application the same way they correct the page.
+  other application the same way they correct the page. An edit that fails is
+  taken off the page again, or cut to the part that was sent, so the two stay
+  alike.
+- **Undo ends where anysteno's own text does.** Undo and retro operators are
+  backspaces, and those delete whatever is in front of the cursor. So the page
+  is cut (`Model::cut_undo`) whenever something else may have changed what that
+  is: a mode or screen change, a click, or any key that went to the other
+  application, including every chord key while only observing. The text before
+  the cut stays on the page, out of reach; only a pending capital survives, so
+  that a full stop, Return and the next sentence still work. A touchpad tap, a
+  touchscreen, a window that takes the focus by itself, and a key rdev has no
+  name for (the extra keys of ISO and Japanese keyboards) cannot be seen from
+  here.
 - **A bare single character means what its file meant by it.** Packs from before
   Plover formatting spell with bare characters; in a Plover dictionary a bare `a`
   is a word. Files the user edited are never converted, so `pack.rs` decides at
@@ -234,7 +246,7 @@ marked wrong.
 
 ## Testing
 
-`steno-core` has 117 unit tests covering hyphenation, stroke parsing and its
+`steno-core` has 118 unit tests covering hyphenation, stroke parsing and its
 round-trip against rendering, chord accumulation (including
 staggered/duplicate/reset), greedy multi-stroke translation, pack
 parsing/errors/overlays, reverse-index ranking and tie-breaking, curriculum
@@ -243,17 +255,20 @@ recognising superseded shipped files, plus 44 integration tests: 36 for the
 formatter in `tests/format.rs`, including undo replayed over multi-byte text and
 unspaced languages, seven in `tests/bare_characters.rs` for dictionaries that
 spell with bare characters, and one in `tests/format_memory.rs` that counts
-allocations to keep undo history linear. The `steno-app` layer adds 101: one
+allocations to keep undo history linear. The `steno-app` layer adds 150: one
 headless test per screen and for the keyboard view, chords, formatted output in
 English and Japanese, text fields, file problems, drills and lookup in packs other
 than the shipped ones, the walkthrough, moving between screens, and what stays in
-the window (40, through `nsh_testing::Headless` and the model), packs that spell
+the window (41, through `nsh_testing::Headless` and the model), packs that spell
 with bare characters (6), damaged, missing and unwritable files (23), settings
 migration, progress tracking and refreshing shipped packs (5), the embedded
 font's coverage of the shipped packs (2), the keyboard drawing (2), theme colour
-blending (1), physical key mapping (5), the suppression policy (7), and what the
-user is told when capture fails (10, on a fake capture). They need no display and
-run in about five seconds.
+blending (1), physical key mapping (5), the suppression policy (7), when a grab is
+restarted and what the user is told when capture fails (18, on a fake capture),
+where each key press goes (12), the order between the user's keys and typed text
+(5), which held keys delay a grab (2), what an edit types (4), and the page, the
+undo and a stand-in for the other application staying alike (17). They need no
+display and run in about five seconds.
 
 Two invariants are asserted against the shipped packs specifically:
 

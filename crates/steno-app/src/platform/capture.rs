@@ -208,6 +208,8 @@ impl Tap {
 struct Listener {
     tap: Tap,
     router: Router,
+    /// Whether the application never sees the keys a chord takes.
+    takes: bool,
     /// Whether the backend also hears the keys anysteno types.
     hears_typing: bool,
     /// How long an event may be held up. Zero for a backend that only hears
@@ -224,6 +226,7 @@ impl Listener {
         Self {
             tap,
             router: Router::default(),
+            takes: true,
             // evdev is below the display server that typed keys go to.
             hears_typing: !cfg!(target_os = "linux"),
             patience: PATIENCE,
@@ -235,6 +238,7 @@ impl Listener {
         Self {
             tap,
             router: Router::default(),
+            takes: false,
             hears_typing: true,
             patience: Duration::ZERO,
             modifiers_down: None,
@@ -248,6 +252,7 @@ impl Listener {
             // A click can move the focus away from text still being typed.
             EventType::ButtonPress(_) => {
                 self.tap.gate.wait_for_text(self.patience);
+                self.passed();
                 return Verdict::default();
             }
             _ => return Verdict::default(),
@@ -270,10 +275,24 @@ impl Listener {
             self.tap.gate.wait_for_text(self.patience);
         }
         self.tap.gate.set_modifier(self.router.modifier_held());
-        if let Some(report) = &verdict.report {
-            self.tap.report(report.clone());
+        match &verdict.report {
+            None => {}
+            Some(Captured::Passed) => self.passed(),
+            Some(report) => {
+                if !self.takes {
+                    self.passed();
+                }
+                self.tap.report(report.clone());
+            }
         }
         verdict
+    }
+
+    fn passed(&self) {
+        // Ordinary typing while no chord can come of it is nobody's business.
+        if self.tap.policy.is_active() {
+            self.tap.report(Captured::Passed);
+        }
     }
 }
 
@@ -737,6 +756,23 @@ mod tests {
         assert!(listener.hear(&EventType::KeyRelease(ctrl)).stuck);
         listener.hears_typing = false;
         assert!(listener.hear(&EventType::KeyPress(c)).take);
+    }
+
+    /// While observing, the application gets the letters of every chord too, so
+    /// anysteno's text is never the last thing in front of the cursor.
+    #[test]
+    fn a_chord_counts_as_input_to_the_application_only_while_observing() {
+        for observing in [true, false] {
+            let (tap, events) = Tap::new();
+            tap.policy.set_keys(["KeyC".to_string()].into());
+            tap.policy.set_active(true);
+            let mut listener = match observing {
+                true => Listener::observing(tap),
+                false => Listener::grabbing(tap, None),
+            };
+            listener.hear(&EventType::KeyPress(rdev::Key::KeyC));
+            assert_eq!(events.try_iter().any(|e| e == Captured::Passed), observing);
+        }
     }
 
     #[cfg(feature = "suppress")]

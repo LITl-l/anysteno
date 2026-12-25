@@ -21,8 +21,11 @@ pub enum Captured {
     /// A chord key came up.
     Up(String),
     /// The chord in progress is void: its keys were taken, but a modifier
-    /// joined them, so what the user meant is not a stroke.
+    /// joined them, so what the user meant is not a stroke. Implies `Passed`.
     Voided,
+    /// The focused application was given something other than anysteno's text.
+    /// The cursor, the text or the focus may have changed.
+    Passed,
 }
 
 /// What to do with one key event.
@@ -86,7 +89,8 @@ impl Router {
         let report = match route {
             Route::Chord => Some(Captured::Down(name.to_string())),
             Route::App if is_modifier(name) && self.void_chord() => Some(Captured::Voided),
-            Route::App | Route::Void | Route::Before => None,
+            Route::App => Some(Captured::Passed),
+            Route::Void | Route::Before => None,
         };
         Verdict {
             take: route != Route::App,
@@ -191,7 +195,7 @@ mod tests {
                     held = 0;
                     chord.clear();
                 }
-                None => {}
+                Some(Captured::Passed) | None => {}
             }
         }
         (app.join(" "), strokes)

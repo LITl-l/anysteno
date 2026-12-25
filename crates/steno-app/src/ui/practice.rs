@@ -99,15 +99,16 @@ pub fn handle_events(state: &mut PracticeState, events: &[StenoEvent]) {
 /// The text takes the height that is left and scrolls inside it, so that the
 /// keyboard and the feed below never leave the window.
 pub fn page_view(store: Store) -> impl IntoElement {
-    // Read once: the theme changes in Settings only, which unmounts this.
-    let t = store.peek(|m| m.theme());
+    // Read once: the theme and the pack change in Settings only, which
+    // unmounts this.
+    let (t, undo_stroke) = store.peek(|m| (m.theme(), m.pack().undo_stroke.clone()));
     let top = store.select(|m| (m.settings.mode, m.suppression_status()));
     let output = store.select(|m| m.output());
     let written = store.select(|m| {
         (
             m.practice.feed.clone(),
             m.practice.stats.clone(),
-            m.pending(),
+            pending_note(m.settings.mode, &m.pending()),
         )
     });
 
@@ -135,7 +136,7 @@ pub fn page_view(store: Store) -> impl IntoElement {
                         .child(heading(&t, "Practice"))
                         .child(
                             row()
-                                .child(button(&t, "Undo", move || store.write(|m| m.undo())))
+                                .child(undo(store, &t, mode, &undo_stroke))
                                 .child(button(&t, "Clear", move || {
                                     store.write(|m| m.clear_output())
                                 })),
@@ -187,6 +188,16 @@ pub fn page_view(store: Store) -> impl IntoElement {
         }))
 }
 
+/// In the other application only the stroke can undo: clicking a button here
+/// takes the focus, and the backspaces, away from it.
+fn undo(store: Store, t: &Theme, mode: Mode, stroke: &str) -> View {
+    match mode {
+        Mode::InApp => row().child(button(t, "Undo", move || store.write(|m| m.undo()))),
+        Mode::SystemWide if stroke.is_empty() => row(),
+        Mode::SystemWide => row().child(muted(t, &format!("undo with {stroke}"))),
+    }
+}
+
 /// Output destination. This is a consequential switch, so it says where the
 /// text will land rather than naming an internal mode.
 fn destination(store: Store, t: &Theme, current: Mode) -> View {
@@ -211,7 +222,7 @@ fn suppression_note(t: &Theme, status: &Status) -> Text {
             t.ok,
         ),
         Status::Observing(reason) => (
-            format!("The letters you press also reach the other app: {reason}."),
+            format!("The letters you press also reach the other app, so undo is off: {reason}."),
             t.mid,
         ),
         Status::Unavailable(reason) => (
@@ -247,7 +258,20 @@ fn feed(t: &Theme, lines: &[FeedLine]) -> View {
     col
 }
 
-fn totals(t: &Theme, stats: &SessionStats, pending: &[String]) -> View {
+/// What settles an unfinished outline. In system-wide mode Space goes to the
+/// other application.
+fn pending_note(mode: Mode, pending: &[String]) -> String {
+    if pending.is_empty() {
+        return String::new();
+    }
+    let settles = match mode {
+        Mode::InApp => "press space to settle",
+        Mode::SystemWide => "your next stroke settles it",
+    };
+    format!("waiting on: {} ({settles})", pending.join(" / "))
+}
+
+fn totals(t: &Theme, stats: &SessionStats, pending: &str) -> View {
     let wpm = stats
         .wpm()
         .map(|w| format!("{w:.0}"))
@@ -260,10 +284,21 @@ fn totals(t: &Theme, stats: &SessionStats, pending: &[String]) -> View {
             .child(stat(t, &stats.strokes().to_string(), "strokes")),
     );
     if !pending.is_empty() {
-        col = col.child(muted(
-            t,
-            &format!("waiting on: {} (press space to settle)", pending.join(" / ")),
-        ));
+        col = col.child(muted(t, pending));
     }
     col.child(space(SPACE_MD))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_is_only_offered_where_it_settles_an_outline() {
+        let pending = ["KAT".to_string()];
+        assert!(pending_note(Mode::InApp, &pending).contains("press space"));
+        let elsewhere = pending_note(Mode::SystemWide, &pending);
+        assert!(elsewhere.contains("KAT") && !elsewhere.contains("space"), "{elsewhere}");
+        assert_eq!(pending_note(Mode::SystemWide, &[]), "");
+    }
 }

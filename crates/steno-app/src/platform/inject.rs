@@ -24,6 +24,28 @@ pub enum Press {
 /// instead of whatever has the focus on the machine that runs them.
 type Keys = Box<dyn FnMut(Press) -> anyhow::Result<()>>;
 
+/// An edit that was only carried out in part, or not at all.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Partial {
+    /// How many key presses went through.
+    pub sent: usize,
+    pub reason: String,
+}
+
+impl Partial {
+    /// What `edit` made of `before` until it stopped.
+    pub fn result(&self, before: &str, edit: &Output) -> String {
+        let deleted = self.sent.min(edit.backspaces);
+        let kept = before.chars().count().saturating_sub(deleted);
+        let typed = self.sent - deleted;
+        before
+            .chars()
+            .take(kept)
+            .chain(edit.text.chars().take(typed))
+            .collect()
+    }
+}
+
 pub struct Injector {
     keys: Keys,
     gate: Arc<Gate>,
@@ -46,11 +68,14 @@ impl Injector {
     /// Stops for good at a modifier key instead of waiting for it to be let go:
     /// by then the shortcut may have selected the user's text or moved to
     /// another window, and the rest of the edit would land there.
-    pub fn send(&mut self, edit: &Output) -> anyhow::Result<()> {
-        for press in presses(edit) {
-            self.gate
-                .type_key(|| (self.keys)(press))
-                .unwrap_or_else(|| Err(anyhow::anyhow!("typing stopped: {MODIFIER}")))?;
+    pub fn send(&mut self, edit: &Output) -> Result<(), Partial> {
+        for (sent, press) in presses(edit).enumerate() {
+            let reason = match self.gate.type_key(|| (self.keys)(press)) {
+                Some(Ok(())) => continue,
+                Some(Err(e)) => e.to_string(),
+                None => format!("typing stopped: {MODIFIER}"),
+            };
+            return Err(Partial { sent, reason });
         }
         Ok(())
     }
@@ -136,14 +161,27 @@ mod tests {
             let gate = Arc::clone(&gate);
             move |count| gate.set_modifier(count == 2)
         });
-        let error = injector.send(&edit(0, " cat")).unwrap_err();
-        assert!(error.to_string().contains("Ctrl"), "{error}");
+        let partial = injector.send(&edit(0, " cat")).unwrap_err();
+        assert!(partial.reason.contains("Ctrl"), "{}", partial.reason);
+        assert_eq!(partial.sent, 2);
         assert_eq!(*typed.borrow(), [Press::Char(' '), Press::Char('c')]);
 
         gate.set_modifier(false);
         injector.send(&edit(1, "")).unwrap();
         assert_eq!(typed.borrow().last(), Some(&Press::Backspace));
         assert_eq!(typed.borrow().len(), 3, "the rest of the word is not typed later");
+    }
+
+    #[test]
+    fn a_partial_edit_leaves_what_was_sent() {
+        let after = |sent| {
+            let reason = String::new();
+            Partial { sent, reason }.result("漢字 cat", &edit(3, "new"))
+        };
+        assert_eq!(after(0), "漢字 cat");
+        assert_eq!(after(2), "漢字 c");
+        assert_eq!(after(3), "漢字 ");
+        assert_eq!(after(5), "漢字 ne");
     }
 
     #[test]

@@ -326,16 +326,19 @@ fn nav(store: Store) -> impl IntoElement {
 }
 
 fn status_bar(store: Store) -> impl IntoElement {
-    let status = store.select(|m| (m.theme(), m.status.clone()));
+    let status = store.select(|m| (m.theme(), [m.typing_status.clone(), m.status.clone()]));
     dynamic(move || {
         let (t, status) = status.get();
-        let text = if status.is_empty() { "ready".to_string() } else { status };
-        view()
+        let mut lines: Vec<_> = status.into_iter().filter(|line| !line.is_empty()).collect();
+        if lines.is_empty() {
+            lines.push("ready".to_string());
+        }
+        let bar = view()
             .w_full()
             .px(px(SPACE_MD))
             .py(px(6.0))
-            .bg(rgb(t.bg))
-            .child(muted(&t, &text))
+            .bg(rgb(t.bg));
+        lines.iter().fold(bar, |bar, line| bar.child(muted(&t, line)))
     })
 }
 
